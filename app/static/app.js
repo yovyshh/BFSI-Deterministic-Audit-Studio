@@ -312,11 +312,15 @@ async function sendMessage() {
       } else if (evName === "thinking") {
         reasoningText += data.delta || "";
         turn.thinkEl.style.display = "inline-flex";
-        turn.thinkLabel.textContent = "Reasoning...";
+        const speedTxt = data.tok_per_sec ? ` · ${data.tokens} tok · ${data.tok_per_sec} tok/s` : "";
+        turn.thinkLabel.textContent = `Reasoning...${speedTxt}`;
       } else if (evName === "delta") {
         turn.thinkEl.style.display = "none";
         rawAnswer += data.delta || "";
         turn.bodyEl.innerHTML = renderStreamingMarkdown(rawAnswer);
+        if (data.tok_per_sec) {
+          turn.metaEl.innerHTML = `<span>${data.tokens} tokens · ${data.tok_per_sec} tok/s</span>`;
+        }
         scrollToBottomIfNeeded();
       } else if (evName === "replace") {
         turn.thinkEl.style.display = "none";
@@ -337,9 +341,11 @@ async function sendMessage() {
           turn.bodyEl.innerHTML = renderStreamingMarkdown(rawAnswer);
         }
         const badges = [];
-        if (data.verification_status) badges.push(statusPillHtml(data.verification_status));
         if (data.result_status) badges.push(statusPillHtml(`AUDIT: ${data.result_status}`));
         if (data.document_id) badges.push(`<span>Doc: <code>${escapeHtml(data.document_id)}</code></span>`);
+        if (data.tokens != null) {
+          badges.push(`<span>${data.tokens} tokens · ${data.tok_per_sec} tok/s · ${data.elapsed_s}s</span>`);
+        }
         turn.metaEl.innerHTML = badges.join(" ");
 
         const techParts = [];

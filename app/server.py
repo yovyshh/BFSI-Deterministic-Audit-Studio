@@ -501,7 +501,22 @@ def create_app(
         def _sse(event: str, payload: Dict[str, Any]) -> str:
             return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
+        _PLAYGROUND_SYSTEM_PROMPT = (
+            "You are BFSI Audit Studio, an expert financial & regulatory audit assistant powered by Ministral 3 14B.\n"
+            "You are given VERIFIED deterministic outputs from our Python Decimal audit engine and SQLite Knowledge Store "
+            "(document metadata, financial summary, deterministic audit findings, and extracted line items).\n\n"
+            "Guidelines:\n"
+            "1. Respond naturally, clearly, and professionally like ChatGPT — use clean Markdown headings, "
+            "concise paragraphs, bulleted/numbered findings, and well-aligned Markdown tables.\n"
+            "2. Use ONLY the numbers, amounts, dates, and statuses present in the provided verified engine data and extracted rows. "
+            "Never invent or guess missing figures.\n"
+            "3. Clearly state the audit/reconciliation verdict, highlight key financial figures and any discrepancies, "
+            "and directly answer every part of the user's question."
+        )
+
         def _event_gen():
+            import time as _time
+
             active_doc_id = document_id.strip() if document_id and document_id.strip() else None
             stage_a_payload: Optional[Dict[str, Any]] = None
             try:
@@ -520,65 +535,113 @@ def create_app(
                         stage_a_payload = pipeline.process_existing(document_id=active_doc_id)
 
                 online = use_llm and llama_client.health().get("status") == "online"
+                if not online:
+                    yield _sse("error", {"message": "Ministral 3 14B (llama-server) is offline. Please start llama-server on port 8081."})
+                    return
+
+                messages: List[Dict[str, Any]]
+                stored_payload: Dict[str, Any] = {}
+                result_status: Optional[str] = None
 
                 if active_doc_id:
-                    from querying.zero_trust_qa import ZeroTrustQAPipeline
+                    doc = pipeline.doc_repo.get_document(active_doc_id)
+                    if doc is None:
+                        yield _sse("error", {"message": f"Document '{active_doc_id}' not found."})
+                        return
+                    summary = pipeline.fin_repo.get_current_summary(active_doc_id) or {}
+                    audit_run = pipeline.audit_repo.get_current_audit_run(active_doc_id) or {}
+                    findings = pipeline.audit_repo.get_current_findings(active_doc_id)
+                    result_status = audit_run.get("overall_audit_status", "REVIEW")
 
-                    llm_fn = None
-                    stream_fn = None
-                    if online:
-                        def _zt_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-                            res = llama_client.chat(
-                                messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-                                temperature=0.0,
-                                max_tokens=2048,
-                                response_format=schema,
-                            )
-                            return {"content": res.content, "finish_reason": res.finish_reason}
+                    line_items = [
+                        {
+                            "row_uid": t.row_uid or t.transaction_id,
+                            "sl_no": t.sl_no,
+                            "section": t.section,
+                            "date": t.date,
+                            "description": t.description,
+                            "account_code": t.account_code,
+                            "debit": str(t.debit) if t.debit is not None else None,
+                            "credit": str(t.credit) if t.credit is not None else None,
+                            "amount": str(t.amount) if t.amount is not None else None,
+                            "is_blank_amount": t.is_blank_amount,
+                            "is_subtotal_row": t.is_subtotal_row,
+                            "raw_text": t.raw_extracted_text,
+                        }
+                        for t in doc.transactions
+                    ]
+                    stored_payload = {
+                        "document_id": doc.document_id,
+                        "document_profile": doc.document_profile.value,
+                        "currency": doc.currency,
+                        "reported_total_credits": str(doc.reported_total_credits) if doc.reported_total_credits is not None else None,
+                        "reported_total_debits": str(doc.reported_total_debits) if doc.reported_total_debits is not None else None,
+                        "financial_summary": summary,
+                        "audit_findings": findings,
+                        "line_items": line_items,
+                    }
+                    user_msg = (
+                        f"USER QUESTION:\n{prompt}\n\n"
+                        f"VERIFIED ENGINE DATA (SQLite Knowledge Store):\n"
+                        f"{json.dumps(stored_payload, ensure_ascii=False)}"
+                    )
+                    messages = [
+                        {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_msg},
+                    ]
+                    yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
+                else:
+                    messages = [
+                        {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ]
+                    yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
 
-                        def _zt_stream(sys_p: str, usr_p: str):
-                            return llama_client.chat_stream(
-                                messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-                                temperature=0.0,
-                                max_tokens=2048,
-                            )
-
-                        llm_fn = _zt_llm
-                        stream_fn = _zt_stream
-
-                    zt = ZeroTrustQAPipeline(db=db, llm_callable=llm_fn)
-                    for ev in zt.stream_ask(document_id=active_doc_id, question=prompt, stream_callable=stream_fn):
-                        if ev["event"] == "done" and stage_a_payload is not None:
-                            ev["data"]["stage_a"] = stage_a_payload
-                        yield _sse(ev["event"], ev["data"])
-                    return
-
-                # Direct streaming chat when no document is attached
-                if not online:
-                    yield _sse("error", {"message": "Ministral 3 14B (llama-server) is offline. Start the model or attach a document."})
-                    return
-
-                yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
-                sys_prompt = load_default_system_prompt()
+                t0 = _time.perf_counter()
                 ans_parts: List[str] = []
                 reason_parts: List[str] = []
+                token_count = 0
+
                 for chunk in llama_client.chat_stream(
-                    messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
+                    messages=messages,
                     temperature=0.2,
                     max_tokens=2048,
                 ):
-                    if chunk["type"] == "reasoning":
-                        reason_parts.append(chunk["delta"])
-                        yield _sse("thinking", {"delta": chunk["delta"]})
-                    elif chunk["type"] == "content":
-                        ans_parts.append(chunk["delta"])
-                        yield _sse("delta", {"delta": chunk["delta"]})
+                    ctype = chunk.get("type")
+                    if ctype == "reasoning":
+                        d = chunk.get("delta") or ""
+                        if d:
+                            token_count += 1
+                            reason_parts.append(d)
+                            elapsed = max(_time.perf_counter() - t0, 0.001)
+                            yield _sse("thinking", {
+                                "delta": d,
+                                "tokens": token_count,
+                                "tok_per_sec": round(token_count / elapsed, 1),
+                            })
+                    elif ctype == "content":
+                        d = chunk.get("delta") or ""
+                        if d:
+                            token_count += 1
+                            ans_parts.append(d)
+                            elapsed = max(_time.perf_counter() - t0, 0.001)
+                            yield _sse("delta", {
+                                "delta": d,
+                                "tokens": token_count,
+                                "tok_per_sec": round(token_count / elapsed, 1),
+                            })
+
+                total_elapsed = max(_time.perf_counter() - t0, 0.001)
                 yield _sse("done", {
-                    "document_id": None,
-                    "verification_status": "DIRECT_MODEL",
+                    "document_id": active_doc_id,
+                    "result_status": result_status,
+                    "tokens": token_count,
+                    "tok_per_sec": round(token_count / total_elapsed, 1),
+                    "elapsed_s": round(total_elapsed, 2),
                     "answer": "".join(ans_parts),
                     "reasoning": "".join(reason_parts) or None,
-                    "stored_data": {},
+                    "stored_data": stored_payload,
+                    "stage_a": stage_a_payload,
                 })
             except Exception as exc:  # noqa: BLE001
                 yield _sse("error", {"message": str(exc)})
