@@ -560,7 +560,9 @@ class LlamaServerClient:
                         yield {"type": "reasoning", "delta": buf}
                     break
 
-        with httpx.Client(timeout=timeout) as client:
+        with (
+            __import__("httpx").Client(timeout=timeout) as client
+        ):
             with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=payload) as resp:
                 resp.raise_for_status()
                 for raw_line in resp.iter_lines():
