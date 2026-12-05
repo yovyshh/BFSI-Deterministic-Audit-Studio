@@ -72,12 +72,17 @@ def _clean_money_str(val: Any, default_zero: bool = False) -> Optional[str]:
     text = str(val).strip()
     if text.lower() in _DASH_PLACEHOLDERS:
         return "0.00" if default_zero else None
+    is_neg = text.startswith("(") and text.endswith(")")
+    if is_neg:
+        text = text[1:-1].strip()
     # Handle OCR space-decimal trap when no decimal point is present (e.g. '90,000 00')
     if "." not in text:
         text = _SPACE_DECIMAL_RE.sub(r"\1.\2", text)
     cleaned = _MONEY_STRIP_RE.sub("", text)
     if not cleaned or cleaned.lower() in _DASH_PLACEHOLDERS:
         return "0.00" if default_zero else None
+    if is_neg and not cleaned.startswith("-"):
+        cleaned = f"-{cleaned}"
     return cleaned
 
 

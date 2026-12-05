@@ -80,7 +80,17 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             return m.group(1).strip() if m else None
 
         account_ref = _match(r"Account\s*(?:No\.?|Number|Reference)\s*[:|]\s*([A-Z0-9X\-]+)") or ""
-        currency = (_match(r"Currency\s*[:|]\s*([A-Z]{3})") or "INR").upper()
+        explicit_curr = _match(r"Currency\s*[:|]\s*([A-Z]{3})")
+        if explicit_curr:
+            currency = explicit_curr.upper()
+        elif re.search(r"\bUSD\b|\$", md_text, flags=re.IGNORECASE) and not re.search(r"\bINR\b|₹", md_text, flags=re.IGNORECASE):
+            currency = "USD"
+        elif re.search(r"\bEUR\b|€", md_text, flags=re.IGNORECASE):
+            currency = "EUR"
+        elif re.search(r"\bGBP\b|£", md_text, flags=re.IGNORECASE):
+            currency = "GBP"
+        else:
+            currency = "INR"
         opening = _clean_money_str(_match(r"Opening\s+Balance\s*[:|]\s*([^\n|]+)"))
         closing = _clean_money_str(_match(r"(?:Reported\s+)?Closing\s+Balance\s*[:|]\s*([^\n|]+)"))
 
