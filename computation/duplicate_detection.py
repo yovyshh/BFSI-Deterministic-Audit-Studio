@@ -64,10 +64,24 @@ class DuplicateDetectionEngine:
 
         exact_duplicates: List[Dict[str, Any]] = []
         exact_ids: set[str] = set()
+        excess_duplicate_row_uids: List[str] = []
+        excess_debits_total = ZERO_DECIMAL
+        excess_credits_total = ZERO_DECIMAL
+
         for key, txns in exact_groups.items():
             if len(txns) > 1:
                 for t in txns:
                     exact_ids.add(t.transaction_id)
+                uids = [t.row_uid or t.transaction_id for t in txns]
+                kept_uid = uids[0]
+                excess_uids = uids[1:]
+                excess_duplicate_row_uids.extend(excess_uids)
+                unit_amt = Decimal(key[3])
+                excess_amt = unit_amt * Decimal(len(excess_uids))
+                if key[2] == "DEBIT":
+                    excess_debits_total += excess_amt
+                elif key[2] == "CREDIT":
+                    excess_credits_total += excess_amt
                 exact_duplicates.append(
                     {
                         "category": "EXACT_DUPLICATE",
@@ -77,6 +91,10 @@ class DuplicateDetectionEngine:
                         "amount": key[3],
                         "description": key[4],
                         "transaction_ids": [t.transaction_id for t in txns],
+                        "row_uids": uids,
+                        "kept_row_uid": kept_uid,
+                        "excess_row_uids": excess_uids,
+                        "excess_amount": format_money(excess_amt, doc.currency) or "0.00",
                         "count": len(txns),
                     }
                 )
@@ -117,6 +135,10 @@ class DuplicateDetectionEngine:
             "reference_collision_groups": len(reference_collisions),
             "potential_duplicate_groups": len(potential_duplicates),
             "exact_duplicates": exact_duplicates,
+            "duplicate_groups": exact_duplicates,
+            "excess_duplicate_row_uids": excess_duplicate_row_uids,
+            "excess_duplicate_debits_total": format_money(excess_debits_total, doc.currency) or "0.00",
+            "excess_duplicate_credits_total": format_money(excess_credits_total, doc.currency) or "0.00",
             "reference_collisions": reference_collisions,
             "potential_duplicates": potential_duplicates,
         }

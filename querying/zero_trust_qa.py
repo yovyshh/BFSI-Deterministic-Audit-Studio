@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Set, 
 
 from pydantic import BaseModel, Field
 
+from computation.duplicate_detection import DuplicateDetectionEngine
 from schemas.document import AuditStatus, DocumentProfile, FinancialDocument
 from schemas.money import format_money
 from storage.audit_repository import AuditRepository
@@ -49,6 +50,8 @@ ALLOWED_SUMMARY_KEYS: Set[str] = {
     "debit_transaction_count",
     "zero_value_transaction_count",
     "missing_amount_transaction_count",
+    "excess_duplicate_debits_total",
+    "excess_duplicate_credits_total",
 }
 
 
@@ -56,6 +59,7 @@ class PlanStep(BaseModel):
     step_id: str
     op: Literal[
         "select_rows",
+        "select_duplicate_excess_rows",
         "sum_rows",
         "count_rows",
         "get_row_amount",
@@ -101,6 +105,10 @@ class VerifiedExecutionBundle(BaseModel):
 # ---------------------------------------------------------------------------
 
 _ROW_REF_RE = re.compile(r"\b(income|expenditure|receipt|payment)\s*(?:item\s*)?#?\s*(\d+)\b", flags=re.IGNORECASE)
+_DUP_REVERSAL_RE = re.compile(
+    r"(?:\b(?:reverse|revers\w+|remove|deduplicat\w+|exclud\w+)\b.{0,40}\bduplicate\b|\bduplicate\b.{0,40}\b(?:reverse|revers\w+|remove|deduplicat\w+|exclud\w+)\b)",
+    flags=re.IGNORECASE,
+)
 
 
 def _parse_opt_decimal(val: Any) -> Optional[Decimal]:
@@ -184,6 +192,48 @@ def validate_query_plan(
 
         defined_steps.add(step.step_id)
 
+    # Duplicate-Reversal Sanity Check
+    if _DUP_REVERSAL_RE.search(question or ""):
+        dup_info = DuplicateDetectionEngine.detect(doc)
+        if dup_info.get("excess_duplicate_row_uids"):
+            uses_dup_op = any(
+                s.op == "select_duplicate_excess_rows"
+                or (s.op == "select_rows" and bool((s.args or {}).get("exclude_exact_duplicates", False)))
+                or (
+                    s.op == "get_summary_metric"
+                    and str((s.args or {}).get("metric_key") or "")
+                    in {"excess_duplicate_debits_total", "excess_duplicate_credits_total"}
+                )
+                for s in plan.steps
+            )
+            step_by_id = {s.step_id: s for s in plan.steps}
+            bad_closing_adj = False
+            for s in plan.steps:
+                if s.op in {"add", "subtract"}:
+                    l_s = step_by_id.get(str((s.args or {}).get("left_ref") or ""))
+                    r_s = step_by_id.get(str((s.args or {}).get("right_ref") or ""))
+                    pair = (l_s, r_s)
+                    touches_closing = any(
+                        p is not None
+                        and p.op == "get_summary_metric"
+                        and "closing_balance" in str((p.args or {}).get("metric_key") or "")
+                        for p in pair
+                    )
+                    if touches_closing:
+                        other = r_s if (l_s and l_s.op == "get_summary_metric" and "closing_balance" in str((l_s.args or {}).get("metric_key") or "")) else l_s
+                        if other is not None and other.op == "sum_rows":
+                            src = step_by_id.get(str((other.args or {}).get("step_ref") or ""))
+                            if src is not None and src.op == "select_rows":
+                                # Adding/subtracting a category sum (e.g. account_code_prefix) into closing balance
+                                if (src.args or {}).get("account_code_prefix") or (src.args or {}).get("keyword_contains"):
+                                    bad_closing_adj = True
+            if bad_closing_adj or not uses_dup_op:
+                errors.append(
+                    "DUPLICATE_REVERSAL_ERROR: Question asks to reverse/remove exact duplicate(s); "
+                    "use op='select_duplicate_excess_rows' (or metric_key='excess_duplicate_debits_total') "
+                    "and select_rows(..., exclude_exact_duplicates=True) instead of adding/subtracting a category sum."
+                )
+
     return errors
 
 
@@ -204,6 +254,8 @@ def execute_query_plan(
 ) -> VerifiedExecutionBundle:
     """Execute a validated QueryPlan purely in Python Decimal."""
     row_by_uid = {(t.row_uid or t.transaction_id): t for t in doc.transactions}
+    dup_info = DuplicateDetectionEngine.detect(doc)
+    excess_dup_uids: Set[str] = set(dup_info.get("excess_duplicate_row_uids") or [])
     step_values: Dict[str, Any] = {}
     step_uids: Dict[str, List[str]] = {}
     metrics: List[VerifiedMetric] = []
@@ -244,6 +296,7 @@ def execute_query_plan(
             has_acct_code = args.get("has_account_code")
             include_blanks = bool(args.get("include_blanks", False))
             include_subtotals = bool(args.get("include_subtotals", False))
+            exclude_exact_duplicates = bool(args.get("exclude_exact_duplicates", False))
             only_blanks = bool(args.get("only_blanks", False))
             only_explicit_zeros = bool(args.get("only_explicit_zeros", False))
             min_amt = _parse_opt_decimal(args.get("min_amount"))
@@ -258,10 +311,23 @@ def execute_query_plan(
                 uid = t.row_uid or t.transaction_id
                 if uid in excl_uids:
                     continue
+                if exclude_exact_duplicates and uid in excess_dup_uids:
+                    continue
                 if req_uids and uid not in req_uids:
                     continue
+                amt = _row_numeric_amount(t)
+                is_blank = bool(t.is_blank_amount or amt is None)
                 if sec and t.section.upper() != sec:
-                    continue
+                    # Include explicit 0.00 rows (section='OTHER') when filtering by account_code_prefix unless strict_gt is set
+                    if not (
+                        acct_prefix
+                        and sec in {"DEBIT", "CREDIT"}
+                        and strict_gt is None
+                        and not is_blank
+                        and amt == Decimal("0")
+                        and t.section.upper() == "OTHER"
+                    ):
+                        continue
                 if sl_list and (t.sl_no or "") not in sl_list:
                     continue
                 if isinstance(sl_range, list) and len(sl_range) == 2:
@@ -279,8 +345,6 @@ def execute_query_plan(
                     continue
                 if kw and kw not in (t.description or "").lower():
                     continue
-                amt = _row_numeric_amount(t)
-                is_blank = bool(t.is_blank_amount or amt is None)
                 if only_blanks:
                     if not is_blank:
                         continue
@@ -301,6 +365,22 @@ def execute_query_plan(
                 matched.append(t)
                 _add_ev(t)
 
+            step_values[step.step_id] = matched
+            step_uids[step.step_id] = [t.row_uid or t.transaction_id for t in matched]
+
+        elif op == "select_duplicate_excess_rows":
+            req_dir = str(args.get("direction") or "").strip().upper()
+            matched = []
+            for t in doc.transactions:
+                uid = t.row_uid or t.transaction_id
+                if uid not in excess_dup_uids:
+                    continue
+                if req_dir:
+                    t_dir, _ = DuplicateDetectionEngine._dir_amt(t)
+                    if t_dir != req_dir:
+                        continue
+                matched.append(t)
+                _add_ev(t)
             step_values[step.step_id] = matched
             step_uids[step.step_id] = [t.row_uid or t.transaction_id for t in matched]
 
@@ -368,6 +448,10 @@ def execute_query_plan(
                 raw_v = format_money(doc.reported_total_credits, doc.currency)
             elif raw_v is None and key == "reported_total_debits" and doc.reported_total_debits is not None:
                 raw_v = format_money(doc.reported_total_debits, doc.currency)
+            elif raw_v is None and key == "excess_duplicate_debits_total":
+                raw_v = dup_info.get("excess_duplicate_debits_total")
+            elif raw_v is None and key == "excess_duplicate_credits_total":
+                raw_v = dup_info.get("excess_duplicate_credits_total")
             if raw_v is None:
                 step_values[step.step_id] = None
                 step_uids[step.step_id] = []
@@ -512,6 +596,9 @@ def resolve_placeholders(
         token_map["SUMMARY.reported_total_credits"] = format_money(doc.reported_total_credits, doc.currency) or "N/A"
     if token_map.get("SUMMARY.reported_total_debits") in (None, "N/A") and doc.reported_total_debits is not None:
         token_map["SUMMARY.reported_total_debits"] = format_money(doc.reported_total_debits, doc.currency) or "N/A"
+    dup_info = DuplicateDetectionEngine.detect(doc)
+    token_map["SUMMARY.excess_duplicate_debits_total"] = dup_info.get("excess_duplicate_debits_total") or "0.00"
+    token_map["SUMMARY.excess_duplicate_credits_total"] = dup_info.get("excess_duplicate_credits_total") or "0.00"
 
     unresolved: List[str] = []
 
@@ -856,7 +943,9 @@ class ZeroTrustQAPipeline:
             "(a footing discrepancy between calculated sum and printed total is an audit finding, NOT FALSE_PREMISE). "
             "For select_rows, supported args are: section, sl_no_list, sl_no_range, row_uids, exclude_row_uids, "
             "keyword_contains, account_code_prefix, has_account_code, include_blanks, include_subtotals, "
-            "min_amount, max_amount, strict_gt, strict_lt, only_blanks, only_explicit_zeros. "
+            "exclude_exact_duplicates, min_amount, max_amount, strict_gt, strict_lt, only_blanks, only_explicit_zeros. "
+            "To isolate ONLY the extra duplicate rows to reverse, use op='select_duplicate_excess_rows' with args={'direction': 'DEBIT'|'CREDIT'} "
+            "(or metric_key='excess_duplicate_debits_total'); to compute deduplicated totals, pass exclude_exact_duplicates=true to select_rows. "
             "NEVER stop at select_rows alone—always chain sum_rows/count_rows/subtract/add/ratio_pct/get_summary_metric. "
             "Example steps: "
             "[{\"step_id\":\"s1\",\"op\":\"select_rows\",\"args\":{\"section\":\"EXPENDITURE\",\"include_subtotals\":false}},"
@@ -869,7 +958,12 @@ class ZeroTrustQAPipeline:
             {"rule_id": f.get("rule_id"), "status": f.get("status"), "reason_code": f.get("reason_code")}
             for f in findings
         ]
+        dup_info = DuplicateDetectionEngine.detect(doc)
         generic_summary = {k: summary.get(k) for k in ALLOWED_SUMMARY_KEYS if k in summary}
+        generic_summary["excess_duplicate_debits_total"] = dup_info.get("excess_duplicate_debits_total")
+        generic_summary["excess_duplicate_credits_total"] = dup_info.get("excess_duplicate_credits_total")
+        generic_summary["excess_duplicate_row_uids"] = dup_info.get("excess_duplicate_row_uids")
+        generic_summary["duplicate_groups"] = dup_info.get("duplicate_groups")
         doc_metadata = {
             "document_id": doc.document_id,
             "document_profile": doc.document_profile.value,

@@ -274,3 +274,120 @@ def test_southern_coastal_markdown_bold_headers_precedence_and_na_rendering(tmp_
     assert "SUMMARY.non_contra_income = 0.00" not in md_out
 
 
+def test_southern_coastal_q2_dedup_510_series_and_duplicate_reversal(tmp_path: Path):
+    from audit.rule_executor import PrecomputationPipeline
+    from ingestion.document_ingestion import DocumentIngestionService
+    from querying.zero_trust_qa import (
+        PlanStep,
+        ZeroTrustQAPipeline,
+        ZeroTrustQueryPlan,
+        validate_query_plan,
+    )
+    from storage.database import DatabaseManager
+
+    scb_q2_md = """### Southern Coastal Bank — Q2 Statement (Jul 1 – Sep 30, 2026)
+- **Account Number:** SCB-4402-8819
+- **Currency:** INR
+- **Opening Balance:** ₹12,40,000.00
+- **Closing Balance:** ₹13,37,800.00
+
+| Date | Description | Reference | Debit | Credit | Balance |
+| --- | --- | --- | --- | --- | --- |
+| 2026-07-01 | **Opening Balance** | — | — | — | 12,40,000.00 |
+| 2026-07-03 | NEFT Grant Inward | UTR-101 | — | 4,50,000.00 | 16,90,000.00 |
+| 2026-07-08 | Cloud Hosting 510/101 | INV-201 | 75,000.00 | — | 16,15,000.00 |
+| 2026-07-12 | Office Rent 510/102 | INV-202 | 40,000.00 | — | 15,75,000.00 |
+| 2026-07-18 | Software License 510-104 | INV-203 | 48,500 00 | — | 15,26,500.00 |
+| 2026-07-25 | Fee Collection | DEP-301 | — | 2,95,500.00 | 18,22,000.00 |
+| 2026-08-05 | Payroll Disbursement | PAY-401 | 3,96,700.00 | — | 14,25,300.00 |
+| 2026-08-14 | Equipment Lease | INV-204 | 1,50,000.00 | — | 12,75,300.00 |
+| 2026-08-22 | Consulting Fees | INV-205 | 1,50,000.00 | — | 11,25,300.00 |
+| 2026-09-02 | Telecom Maintenance 510/105 | POS-901 | 18,750.00 | — | 11,06,550.00 |
+| 2026-09-02 | Telecom Maintenance 510/105 | POS-901 | 18,750.00 | — | 10,87,800.00 |
+| 2026-09-10 | Bank Locker Fee Waiver 510/109 | FEE-000 | 0.00 | — | 10,87,800.00 |
+| 2026-09-20 | Tuition Receipts | DEP-302 | — | 2,50,000.00 | 13,37,800.00 |
+| **Transaction Totals (Jul 1 – Sep 30, 2026)** | | | **8,72,700.00** | **9,95,500.00** | **—** |
+"""
+    md_file = tmp_path / "scb_q2_dedup.md"
+    md_file.write_text(scb_q2_md, encoding="utf-8")
+
+    db = DatabaseManager(tmp_path / "scb_dedup.db")
+    doc = DocumentIngestionService(db).process_file(md_file, document_id="SCB_Q2_DEDUP")
+    run, summary, _, findings = PrecomputationPipeline(db).process_document("SCB_Q2_DEDUP")
+    assert run.overall_audit_status.value == "FAIL"
+    assert str(summary.total_debits) == "897700.00"
+    assert str(summary.total_credits) == "995500.00"
+
+    dup_finding = next(f for f in findings if f.rule_id == "DUP-001")
+    assert dup_finding.status.value == "FAIL"
+    assert dup_finding.calculated_values["excess_duplicate_debits_total"] == "18750.00"
+    assert dup_finding.calculated_values["excess_duplicate_row_uids"] == ["DOC_0010"]
+
+    question = (
+        "Sum all 510-series debit entries before and after removing the exact duplicate, "
+        "calculate their share of total debits before and after deduplication, and reverse the duplicate "
+        "to compute the adjusted closing balance."
+    )
+
+    # 1. Sanity check rejects a broken plan that adds the full 510-series sum to reported_closing_balance
+    bad_plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[
+            PlanStep(step_id="s_510", op="select_rows", args={"section": "DEBIT", "account_code_prefix": "510"}),
+            PlanStep(step_id="s_510_sum", op="sum_rows", args={"step_ref": "s_510"}),
+            PlanStep(step_id="s_cb", op="get_summary_metric", args={"metric_key": "reported_closing_balance"}),
+            PlanStep(step_id="s_bad", op="add", args={"left_ref": "s_cb", "right_ref": "s_510_sum"}),
+        ],
+    )
+    bad_errs = validate_query_plan(bad_plan, doc, summary.model_dump(mode="json"), question=question)
+    assert any("DUPLICATE_REVERSAL_ERROR" in e for e in bad_errs)
+
+    # 2. Valid deduplication + reversal plan executes cleanly via ZeroTrustQAPipeline
+    good_plan_json = json.dumps({
+        "feasibility": "ANSWERABLE",
+        "missing_evidence": [],
+        "false_premise_notes": [],
+        "steps": [
+            {"step_id": "s_510_gross", "op": "select_rows", "args": {"section": "DEBIT", "account_code_prefix": "510"}},
+            {"step_id": "s_510_gross_sum", "op": "sum_rows", "args": {"step_ref": "s_510_gross"}},
+            {"step_id": "s_tot_dr", "op": "get_summary_metric", "args": {"metric_key": "total_debits"}},
+            {"step_id": "s_510_gross_pct", "op": "ratio_pct", "args": {"numerator_ref": "s_510_gross_sum", "denominator_ref": "s_tot_dr"}},
+            {"step_id": "s_510_dedup", "op": "select_rows", "args": {"section": "DEBIT", "account_code_prefix": "510", "exclude_exact_duplicates": True}},
+            {"step_id": "s_510_dedup_sum", "op": "sum_rows", "args": {"step_ref": "s_510_dedup"}},
+            {"step_id": "s_dup_excess", "op": "select_duplicate_excess_rows", "args": {"direction": "DEBIT"}},
+            {"step_id": "s_dup_excess_sum", "op": "sum_rows", "args": {"step_ref": "s_dup_excess"}},
+            {"step_id": "s_adj_dr", "op": "subtract", "args": {"left_ref": "s_tot_dr", "right_ref": "s_dup_excess_sum"}},
+            {"step_id": "s_510_dedup_pct", "op": "ratio_pct", "args": {"numerator_ref": "s_510_dedup_sum", "denominator_ref": "s_adj_dr"}},
+            {"step_id": "s_cb", "op": "get_summary_metric", "args": {"metric_key": "reported_closing_balance"}},
+            {"step_id": "s_adj_cb", "op": "add", "args": {"left_ref": "s_cb", "right_ref": "s_dup_excess_sum"}},
+        ],
+    })
+
+    def _mock_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> str:
+        if schema is not None:
+            return good_plan_json
+        return (
+            "Gross 510-series debits total {{M1}} ({{M3}} of {{M2}}). "
+            "After removing exact duplicate {{M5}}, deduplicated 510-series debits total {{M4}} "
+            "({{M7}} of adjusted debits {{M6}}), and the adjusted closing balance is {{M9}}."
+        )
+
+    res = ZeroTrustQAPipeline(db=db, llm_callable=_mock_llm).ask("SCB_Q2_DEDUP", question)
+    assert res["verifier_status"] == "VERIFIED_PASS", res["verifier_errors"]
+
+    bundle = res["execution_bundle"]
+    by_step = {m["step_id"]: m["value"] for m in bundle["metrics"]}
+    assert by_step["s_510_gross_sum"] == "201000.00"
+    assert by_step["s_510_gross_pct"] == "22.39"
+    assert by_step["s_510_dedup_sum"] == "182250.00"
+    assert by_step["s_dup_excess_sum"] == "18750.00"
+    assert by_step["s_adj_dr"] == "878950.00"
+    assert by_step["s_510_dedup_pct"] == "20.73"
+    assert by_step["s_adj_cb"] == "1356550.00"
+
+    # Explicit 0.00 row (DOC_0011 Bank Locker Fee Waiver 510/109) MUST be included in matched 510-series rows
+    ev_uids = {r["row_uid"] for r in bundle["evidence_rows"]}
+    assert "DOC_0011" in ev_uids
+
+
+
