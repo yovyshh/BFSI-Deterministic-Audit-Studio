@@ -76,10 +76,10 @@ class FindingGenerator:
             or val_bundle.data_quality_status != DataQualityStatus.COMPLETE
         )
 
-        if counts[AuditStatus.REVIEW.value] > 0 or uncertain_inputs:
-            overall = AuditStatus.REVIEW
-        elif counts[AuditStatus.FAIL.value] > 0:
+        if counts[AuditStatus.FAIL.value] > 0:
             overall = AuditStatus.FAIL
+        elif counts[AuditStatus.REVIEW.value] > 0 or uncertain_inputs:
+            overall = AuditStatus.REVIEW
         elif counts[AuditStatus.PASS.value] > 0:
             overall = AuditStatus.PASS
         else:

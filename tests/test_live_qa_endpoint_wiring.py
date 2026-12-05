@@ -213,3 +213,64 @@ def test_pasted_markdown_table_auto_ingests_in_chat_stream(tmp_path: Path):
     assert "7000.00" in body_text
     assert "2000.00" in body_text
 
+
+def test_southern_coastal_markdown_bold_headers_precedence_and_na_rendering(tmp_path: Path):
+    from decimal import Decimal
+    from audit.rule_executor import PrecomputationPipeline
+    from ingestion.document_ingestion import DocumentIngestionService
+    from querying.zero_trust_qa import PlanStep, ZeroTrustQueryPlan, execute_query_plan, render_markdown_from_bundle
+    from storage.database import DatabaseManager
+
+    scb_md = """### Southern Coastal Bank — Q2 Statement (Jul 1 – Sep 30, 2026)
+- **Account Number:** SCB-4402-8819
+- **Currency:** INR
+- **Opening Balance:** ₹12,40,000.00
+- **Closing Balance:** ₹13,37,800.00
+
+| Date | Description | Reference | Debit | Credit | Balance |
+| --- | --- | --- | --- | --- | --- |
+| 2026-07-01 | **Opening Balance** | — | — | — | 12,40,000.00 |
+| 2026-07-03 | NEFT Grant Inward | UTR-101 | — | 4,50,000.00 | 16,90,000.00 |
+| 2026-07-08 | Cloud Hosting 510/101 | INV-201 | 1,15,000.00 | — | 15,75,000.00 |
+| 2026-07-12 | Office Rent 510/102 | INV-202 | 84,200.00 | — | 14,90,800.00 |
+| 2026-07-18 | Equipment Purchase 510-104 | INV-203 | 2,90,000.00 | — | 12,00,800.00 |
+| 2026-07-25 | Fee Collection | DEP-301 | — | 2,95,500.00 | 14,96,300.00 |
+| 2026-08-02 | Vendor Payment | POS-901 | 25,000.00 | — | 14,71,300.00 |
+| 2026-08-02 | Vendor Payment | POS-901 | 25,000.00 | — | 14,46,300.00 |
+| 2026-08-14 | Maintenance 510/105 | INV-204 | 48,500 00 | — | 13,97,800.00 |
+| 2026-08-22 | Consulting Fees | INV-205 | 1,50,000.00 | — | 12,47,800.00 |
+| 2026-09-05 | Tuition Receipts | DEP-302 | — | 2,50,000.00 | 14,97,800.00 |
+| 2026-09-12 | Payroll Disbursement | PAY-401 | 1,20,000.00 | — | 13,77,800.00 |
+| 2026-09-25 | Security Services 510-108 | INV-206 | 40,000.00 | — | 13,37,800.00 |
+| **Transaction Totals (Jul 1 – Sep 30, 2026)** | | | **8,72,700.00** | **9,95,500.00** | **—** |
+"""
+    md_file = tmp_path / "southern_coastal_q2.md"
+    md_file.write_text(scb_md, encoding="utf-8")
+
+    db = DatabaseManager(tmp_path / "scb.db")
+    doc = DocumentIngestionService(db).process_file(md_file, document_id="SCB_Q2")
+    assert doc.opening_balance == Decimal("1240000.00")
+    assert doc.reported_closing_balance == Decimal("1337800.00")
+    assert doc.reported_total_debits == Decimal("872700.00")
+    assert doc.reported_total_credits == Decimal("995500.00")
+
+    run, summary, _, findings = PrecomputationPipeline(db).process_document("SCB_Q2")
+    by_rule = {f.rule_id: f for f in findings}
+    assert by_rule["BAL-001"].status.value == "FAIL"
+    assert by_rule["BAL-001"].variance["debits_variance"] == "25000.00"
+    assert by_rule["BAL-002"].status.value == "PASS"
+    assert by_rule["DUP-001"].status.value == "FAIL"
+    assert run.overall_audit_status.value == "FAIL"
+
+    # Verify None summary metric renders as N/A (never 0.00)
+    plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[PlanStep(step_id="s_none", op="get_summary_metric", args={"metric_key": "non_contra_income"})],
+    )
+    bundle = execute_query_plan(plan, doc, summary.model_dump(mode="json"))
+    md_out = render_markdown_from_bundle(bundle, [f.model_dump(mode="json") for f in findings], audit_run=run.model_dump(mode="json"), currency="INR")
+    assert "| **N/A** |" in md_out
+    assert "SUMMARY.non_contra_income = N/A" in md_out
+    assert "SUMMARY.non_contra_income = 0.00" not in md_out
+
+

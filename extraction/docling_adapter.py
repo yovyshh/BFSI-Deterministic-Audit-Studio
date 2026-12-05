@@ -75,34 +75,38 @@ class DoclingOCRAdapter(BaseOCRAdapter):
         """
         from integrations.llama_server_client import _clean_money_str, _normalize_date_str
 
+        md_clean = re.sub(r"\*\*|__", "", md_text)
+
         def _match(pattern: str) -> Optional[str]:
-            m = re.search(pattern, md_text, flags=re.IGNORECASE)
+            m = re.search(pattern, md_clean, flags=re.IGNORECASE)
             return m.group(1).strip() if m else None
 
         account_ref = _match(r"Account\s*(?:No\.?|Number|Reference)\s*[:|]\s*([A-Z0-9X\-]+)") or ""
         explicit_curr = _match(r"Currency\s*[:|]\s*([A-Z]{3})")
         if explicit_curr:
             currency = explicit_curr.upper()
-        elif re.search(r"\bUSD\b|\$", md_text, flags=re.IGNORECASE) and not re.search(r"\bINR\b|₹", md_text, flags=re.IGNORECASE):
+        elif re.search(r"\bUSD\b|\$", md_clean, flags=re.IGNORECASE) and not re.search(r"\bINR\b|₹", md_clean, flags=re.IGNORECASE):
             currency = "USD"
-        elif re.search(r"\bEUR\b|€", md_text, flags=re.IGNORECASE):
+        elif re.search(r"\bEUR\b|€", md_clean, flags=re.IGNORECASE):
             currency = "EUR"
-        elif re.search(r"\bGBP\b|£", md_text, flags=re.IGNORECASE):
+        elif re.search(r"\bGBP\b|£", md_clean, flags=re.IGNORECASE):
             currency = "GBP"
         else:
             currency = "INR"
         opening = _clean_money_str(_match(r"Opening\s+Balance\s*[:|]\s*([^\n|]+)"))
         closing = _clean_money_str(_match(r"(?:Reported\s+)?Closing\s+Balance\s*[:|]\s*([^\n|]+)"))
+        reported_total_debits: Optional[str] = _clean_money_str(_match(r"(?:Reported\s+)?Total\s+Debits\s*[:|]\s*([^\n|]+)"))
+        reported_total_credits: Optional[str] = _clean_money_str(_match(r"(?:Reported\s+)?Total\s+Credits\s*[:|]\s*([^\n|]+)"))
 
         txns: List[Dict[str, Any]] = []
         seq = 1
         header_cols: List[str] = []
 
-        for raw_line in md_text.splitlines():
+        for raw_line in md_clean.splitlines():
             line = raw_line.strip()
             if not (line.startswith("|") and line.endswith("|")):
                 continue
-            cells = [c.strip() for c in line.strip("|").split("|")]
+            cells = [re.sub(r"^\*+|\*+$", "", c.strip()).strip() for c in line.strip("|").split("|")]
             if not cells or all(set(c) <= {"-", ":"} for c in cells):
                 continue
 
@@ -117,14 +121,27 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             row_map = dict(zip(header_cols, cells))
             desc = next((row_map[k] for k in header_cols if "description" in k or "particular" in k), "")
             desc_l = desc.lower()
-            if desc_l.startswith("opening balance") or desc_l.startswith("transaction totals"):
-                continue
-
             date_raw = next((row_map[k] for k in header_cols if "date" in k), "")
             ref_raw = next((row_map[k] for k in header_cols if "ref" in k or "cheque" in k), "")
             debit_raw = next((row_map[k] for k in header_cols if "debit" in k or "withdraw" in k), None)
             credit_raw = next((row_map[k] for k in header_cols if "credit" in k or "deposit" in k), None)
             bal_raw = next((row_map[k] for k in header_cols if "balance" in k), None)
+
+            row_all_l = " ".join(cells).lower()
+            if desc_l.startswith("opening balance") or date_raw.lower().startswith("opening balance"):
+                if opening is None:
+                    opening = _clean_money_str(bal_raw, default_zero=False)
+                continue
+            if (
+                desc_l.startswith("transaction totals")
+                or date_raw.lower().startswith("transaction totals")
+                or "transaction totals" in row_all_l
+            ):
+                if reported_total_debits is None:
+                    reported_total_debits = _clean_money_str(debit_raw, default_zero=False)
+                if reported_total_credits is None:
+                    reported_total_credits = _clean_money_str(credit_raw, default_zero=False)
+                continue
 
             date_str = _normalize_date_str(date_raw)
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
@@ -266,6 +283,8 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             "currency": currency,
             "opening_balance": opening,
             "reported_closing_balance": closing,
+            "reported_total_debits": reported_total_debits,
+            "reported_total_credits": reported_total_credits,
             "extraction_method": f"docling:{engine_name}",
             "source_filename": source_filename,
             "transactions": txns,

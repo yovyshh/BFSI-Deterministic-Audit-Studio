@@ -531,19 +531,49 @@ def create_app(
             money_hits = re.findall(r"(?:₹|\$|€|£)\s*\d[\d,]*(?:\.\d{2})?|\b\d{1,3}(?:,\d{2,3})+\.\d{2}\b", text)
             return has_stmt_hdr and len(money_hits) >= 2
 
+        def _split_pasted_statement_and_question(text: str) -> tuple[str, str]:
+            """Separate pasted statement/table lines from the user's actual audit question."""
+            stmt_lines: List[str] = []
+            q_lines: List[str] = []
+            in_table = False
+            stmt_meta_re = re.compile(
+                r"^(?:#{1,4}\s+|[-*]\s*\*\*(?:account|currency|period|opening|closing|statement|bank|total)|"
+                r"(?:account|currency|statement\s+period|opening\s+balance|closing\s+balance|reported\s+total)\s*[:|])",
+                flags=re.IGNORECASE,
+            )
+            for raw_ln in text.splitlines():
+                st = raw_ln.strip()
+                if not st:
+                    if in_table:
+                        in_table = False
+                    continue
+                if st.startswith("|") and st.count("|") >= 2:
+                    in_table = True
+                    stmt_lines.append(raw_ln)
+                elif stmt_meta_re.match(st):
+                    stmt_lines.append(raw_ln)
+                else:
+                    q_lines.append(st)
+            stmt_md = "\n".join(stmt_lines).strip() or text
+            user_q = " ".join(q_lines).strip()
+            return stmt_md, user_q
+
         def _event_gen():
             import time as _time
             import uuid as _uuid
 
             active_doc_id = document_id.strip() if document_id and document_id.strip() else None
             stage_a_payload: Optional[Dict[str, Any]] = None
+            effective_prompt = prompt
             try:
                 effective_path = saved_path
                 if effective_path is None and active_doc_id is None and _detect_pasted_financial_table(prompt):
+                    stmt_md, extracted_q = _split_pasted_statement_and_question(prompt)
                     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
                     pasted_id = f"PASTED_{_uuid.uuid4().hex[:6].upper()}"
                     effective_path = UPLOADS_DIR / f"{pasted_id}.md"
-                    effective_path.write_text(prompt, encoding="utf-8")
+                    effective_path.write_text(stmt_md, encoding="utf-8")
+                    effective_prompt = extracted_q or "Summarize the deterministic audit findings and reconciliation status of this statement."
                     yield _sse("status", {"message": "Detected pasted financial table — ingesting into SQLite..."})
 
                 if effective_path is not None:
@@ -600,24 +630,24 @@ def create_app(
                     yield _sse("status", {"message": "Planning deterministic query (json_schema)..."})
                     plan = None
                     try:
-                        plan = zt._plan_with_llm(prompt, doc, summary, findings)
+                        plan = zt._plan_with_llm(effective_prompt, doc, summary, findings)
                     except Exception:
                         plan = None
                     if plan is None:
-                        plan = zt._fallback_plan(prompt, doc, findings)
+                        plan = zt._fallback_plan(effective_prompt, doc, findings)
 
-                    val_errors = validate_query_plan(plan, doc, summary, question=prompt)
+                    val_errors = validate_query_plan(plan, doc, summary, question=effective_prompt)
                     if val_errors and llm_fn is not None:
                         try:
-                            repaired = zt._plan_with_llm(prompt, doc, summary, findings, repair_error="; ".join(val_errors))
+                            repaired = zt._plan_with_llm(effective_prompt, doc, summary, findings, repair_error="; ".join(val_errors))
                             if repaired is not None:
                                 plan = repaired
-                                val_errors = validate_query_plan(plan, doc, summary, question=prompt)
+                                val_errors = validate_query_plan(plan, doc, summary, question=effective_prompt)
                         except Exception as exc:
                             val_errors.append(str(exc))
 
                     if val_errors:
-                        plan = zt._fallback_plan(prompt, doc, findings)
+                        plan = zt._fallback_plan(effective_prompt, doc, findings)
 
                     bundle = execute_query_plan(plan, doc, summary)
                     deterministic_md = render_markdown_from_bundle(
@@ -639,7 +669,7 @@ def create_app(
                             qa_id=f"QA-{_uuid.uuid4().hex[:10]}",
                             run_id=run_id,
                             document_id=active_doc_id,
-                            question=prompt,
+                            question=effective_prompt,
                             planner_json=plan.model_dump(mode="json"),
                             execution_bundle_json=bundle.model_dump(mode="json"),
                             verifier_status=v_stat,
@@ -663,7 +693,7 @@ def create_app(
                         "and AUDIT_FINDINGS. Do NOT create tables or compute new numbers."
                     )
                     note_usr = (
-                        f"QUESTION: {prompt}\n"
+                        f"QUESTION: {effective_prompt}\n"
                         f"VERIFIED_METRICS: {json.dumps([m.model_dump() for m in bundle.metrics])}\n"
                         f"AUDIT_STATUS: {result_status}\n"
                     )
@@ -705,7 +735,7 @@ def create_app(
                     gate_errors = verify_generated_prose(
                         note_text, bundle, doc, summary,
                         audit_run=audit_run, findings=findings,
-                        finish_reason=finish_reason, question=prompt,
+                        finish_reason=finish_reason, question=effective_prompt,
                     )
                     if gate_errors or not note_text:
                         v_stat = "DETERMINISTIC_ONLY"

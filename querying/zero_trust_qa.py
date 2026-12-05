@@ -368,19 +368,33 @@ def execute_query_plan(
                 raw_v = format_money(doc.reported_total_credits, doc.currency)
             elif raw_v is None and key == "reported_total_debits" and doc.reported_total_debits is not None:
                 raw_v = format_money(doc.reported_total_debits, doc.currency)
-            val = Decimal(str(raw_v)) if raw_v is not None else Decimal("0.00")
-            step_values[step.step_id] = val
-            step_uids[step.step_id] = []
-            token = f"M{m_idx}"
-            m_idx += 1
-            metrics.append(VerifiedMetric(
-                token=token,
-                step_id=step.step_id,
-                value=str(val.quantize(Q2, rounding=ROUND_HALF_UP)) if "." in str(val) else str(val),
-                formatted=str(raw_v if raw_v is not None else "0.00"),
-                formula=f"SUMMARY.{key} = {raw_v}",
-                source_row_uids=[],
-            ))
+            if raw_v is None:
+                step_values[step.step_id] = None
+                step_uids[step.step_id] = []
+                token = f"M{m_idx}"
+                m_idx += 1
+                metrics.append(VerifiedMetric(
+                    token=token,
+                    step_id=step.step_id,
+                    value="N/A",
+                    formatted="N/A",
+                    formula=f"SUMMARY.{key} = N/A",
+                    source_row_uids=[],
+                ))
+            else:
+                val = Decimal(str(raw_v))
+                step_values[step.step_id] = val
+                step_uids[step.step_id] = []
+                token = f"M{m_idx}"
+                m_idx += 1
+                metrics.append(VerifiedMetric(
+                    token=token,
+                    step_id=step.step_id,
+                    value=str(val.quantize(Q2, rounding=ROUND_HALF_UP)) if "." in str(val) else str(val),
+                    formatted=str(raw_v),
+                    formula=f"SUMMARY.{key} = {raw_v}",
+                    source_row_uids=[],
+                ))
 
         elif op in {"subtract", "add"}:
             l_val: Decimal = step_values[args["left_ref"]]
@@ -488,13 +502,16 @@ def resolve_placeholders(
         uid = t.row_uid or t.transaction_id
         amt = _row_numeric_amount(t)
         token_map[f"ROW_{uid}"] = format_money(amt, doc.currency) if amt is not None else "NULL (blank)"
+    for k in ALLOWED_SUMMARY_KEYS:
+        v = summary.get(k)
+        token_map[f"SUMMARY.{k}"] = str(v) if v is not None else "N/A"
     for k, v in summary.items():
         if v is not None:
             token_map[f"SUMMARY.{k}"] = str(v)
-    if "SUMMARY.reported_total_credits" not in token_map and doc.reported_total_credits is not None:
-        token_map["SUMMARY.reported_total_credits"] = format_money(doc.reported_total_credits, doc.currency) or ""
-    if "SUMMARY.reported_total_debits" not in token_map and doc.reported_total_debits is not None:
-        token_map["SUMMARY.reported_total_debits"] = format_money(doc.reported_total_debits, doc.currency) or ""
+    if token_map.get("SUMMARY.reported_total_credits") in (None, "N/A") and doc.reported_total_credits is not None:
+        token_map["SUMMARY.reported_total_credits"] = format_money(doc.reported_total_credits, doc.currency) or "N/A"
+    if token_map.get("SUMMARY.reported_total_debits") in (None, "N/A") and doc.reported_total_debits is not None:
+        token_map["SUMMARY.reported_total_debits"] = format_money(doc.reported_total_debits, doc.currency) or "N/A"
 
     unresolved: List[str] = []
 
@@ -697,7 +714,8 @@ def render_markdown_from_bundle(
         lines.append("| --- | --- | --- | ---: |")
         for m in bundle.metrics:
             formula_clean = m.formula.replace("|", "/")
-            lines.append(f"| `{m.token}` | `{m.step_id}` | {formula_clean} | **{m.formatted}** |")
+            fmt_val = "N/A" if (m.formatted is None or str(m.formatted).strip() in {"", "None"}) else str(m.formatted)
+            lines.append(f"| `{m.token}` | `{m.step_id}` | {formula_clean} | **{fmt_val}** |")
 
     if bundle.evidence_rows:
         lines.append("")
