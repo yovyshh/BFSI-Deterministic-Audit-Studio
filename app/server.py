@@ -544,6 +544,15 @@ def create_app(
                 result_status: Optional[str] = None
 
                 if active_doc_id:
+                    import uuid as _uuid
+                    from querying.zero_trust_qa import (
+                        ZeroTrustQAPipeline,
+                        execute_query_plan,
+                        render_markdown_from_bundle,
+                        validate_query_plan,
+                        verify_generated_prose,
+                    )
+
                     doc = pipeline.doc_repo.get_document(active_doc_id)
                     if doc is None:
                         yield _sse("error", {"message": f"Document '{active_doc_id}' not found."})
@@ -551,89 +560,173 @@ def create_app(
                     summary = pipeline.fin_repo.get_current_summary(active_doc_id) or {}
                     audit_run = pipeline.audit_repo.get_current_audit_run(active_doc_id) or {}
                     findings = pipeline.audit_repo.get_current_findings(active_doc_id)
+                    run_id = audit_run.get("audit_run_id")
                     result_status = audit_run.get("overall_audit_status", "REVIEW")
 
-                    line_items = [
-                        {
-                            "row_uid": t.row_uid or t.transaction_id,
-                            "sl_no": t.sl_no,
-                            "section": t.section,
-                            "date": t.date,
-                            "description": t.description,
-                            "account_code": t.account_code,
-                            "debit": str(t.debit) if t.debit is not None else None,
-                            "credit": str(t.credit) if t.credit is not None else None,
-                            "amount": str(t.amount) if t.amount is not None else None,
-                            "is_blank_amount": t.is_blank_amount,
-                            "is_subtotal_row": t.is_subtotal_row,
-                            "raw_text": t.raw_extracted_text,
-                        }
-                        for t in doc.transactions
-                    ]
-                    stored_payload = {
-                        "document_id": doc.document_id,
-                        "document_profile": doc.document_profile.value,
-                        "currency": doc.currency,
-                        "reported_total_credits": str(doc.reported_total_credits) if doc.reported_total_credits is not None else None,
-                        "reported_total_debits": str(doc.reported_total_debits) if doc.reported_total_debits is not None else None,
-                        "financial_summary": summary,
-                        "audit_findings": findings,
-                        "line_items": line_items,
-                    }
-                    compact_summary = {k: v for k, v in summary.items() if v is not None}
-                    compact_findings = [
-                        {
-                            "rule_id": f.get("rule_id"),
-                            "status": f.get("status"),
-                            "summary": f.get("summary"),
-                            "variance": f.get("variance"),
-                        }
-                        for f in findings
-                    ]
-                    compact_items = [
-                        {
-                            "sl": t.sl_no or (t.row_uid or t.transaction_id),
-                            "sec": t.section,
-                            "desc": t.description,
-                            "amt": str(t.amount) if t.amount is not None else (
-                                str(t.credit) if (t.credit and t.credit > 0) else (
-                                    str(t.debit) if (t.debit and t.debit > 0) else ("BLANK" if t.is_blank_amount else "0.00")
-                                )
-                            ),
-                            **({"subtotal": True} if t.is_subtotal_row else {}),
-                        }
-                        for t in doc.transactions
-                    ]
-                    llm_context = {
-                        "document_id": doc.document_id,
-                        "profile": doc.document_profile.value,
-                        "currency": doc.currency,
-                        "reported_total_credits": stored_payload["reported_total_credits"],
-                        "reported_total_debits": stored_payload["reported_total_debits"],
-                        "financial_summary": compact_summary,
-                        "audit_findings": compact_findings,
-                        "line_items": compact_items,
-                    }
-                    ctx_json = json.dumps(llm_context, ensure_ascii=False, separators=(",", ":"))
-                    if len(ctx_json) > 16000:
-                        llm_context["line_items"] = compact_items[:80]
-                        llm_context["line_items_truncated"] = f"Showing first 80 of {len(compact_items)} rows"
-                        ctx_json = json.dumps(llm_context, ensure_ascii=False, separators=(",", ":"))
-                    user_msg = (
-                        f"USER QUESTION:\n{prompt}\n\n"
-                        f"VERIFIED ENGINE DATA:\n{ctx_json}"
+                    llm_fn = None
+                    if online:
+                        def _zt_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                            res = llama_client.chat(
+                                messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                                temperature=0.0,
+                                max_tokens=2048,
+                                response_format=schema,
+                            )
+                            return {"content": res.content, "finish_reason": res.finish_reason}
+                        llm_fn = _zt_llm
+
+                    zt = ZeroTrustQAPipeline(db=db, llm_callable=llm_fn)
+                    yield _sse("status", {"message": "Planning deterministic query (json_schema)..."})
+                    plan = None
+                    try:
+                        plan = zt._plan_with_llm(prompt, doc, summary, findings)
+                    except Exception:
+                        plan = None
+                    if plan is None:
+                        plan = zt._fallback_plan(prompt, doc, findings)
+
+                    val_errors = validate_query_plan(plan, doc, summary, question=prompt)
+                    if val_errors and llm_fn is not None:
+                        try:
+                            repaired = zt._plan_with_llm(prompt, doc, summary, findings, repair_error="; ".join(val_errors))
+                            if repaired is not None:
+                                plan = repaired
+                                val_errors = validate_query_plan(plan, doc, summary, question=prompt)
+                        except Exception as exc:
+                            val_errors.append(str(exc))
+
+                    if val_errors:
+                        plan = zt._fallback_plan(prompt, doc, findings)
+
+                    bundle = execute_query_plan(plan, doc, summary)
+                    deterministic_md = render_markdown_from_bundle(
+                        bundle, findings, audit_run=audit_run, currency=doc.currency
                     )
-                    messages = [
-                        {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_msg},
-                    ]
-                    yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
-                else:
-                    messages = [
-                        {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ]
-                    yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
+                    yield _sse("delta", {"delta": deterministic_md})
+
+                    stored_payload = {
+                        "verification_status": "DETERMINISTIC_ONLY",
+                        "query_plan": plan.model_dump(mode="json"),
+                        "verified_execution_bundle": bundle.model_dump(mode="json"),
+                        "matched_line_items": bundle.evidence_rows,
+                    }
+
+                    if not online or bundle.feasibility == "NOT_IN_EVIDENCE":
+                        v_stat = "NOT_IN_EVIDENCE" if bundle.feasibility == "NOT_IN_EVIDENCE" else "DETERMINISTIC_ONLY"
+                        stored_payload["verification_status"] = v_stat
+                        zt.audit_repo.log_qa_audit(
+                            qa_id=f"QA-{_uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            document_id=active_doc_id,
+                            question=prompt,
+                            planner_json=plan.model_dump(mode="json"),
+                            execution_bundle_json=bundle.model_dump(mode="json"),
+                            verifier_status=v_stat,
+                            verifier_errors=val_errors,
+                            model_name="deterministic_only",
+                        )
+                        yield _sse("done", {
+                            "document_id": active_doc_id,
+                            "result_status": result_status,
+                            "verification_status": v_stat,
+                            "answer": deterministic_md,
+                            "stored_data": stored_payload,
+                            "stage_a": stage_a_payload,
+                        })
+                        return
+
+                    # Step 5: Optional 2-3 sentence Auditor Note, streamed live and HARD-GATED
+                    note_sys = (
+                        "You are an audit reviewer. Write ONLY a 2-3 sentence plain-English Auditor Note "
+                        "summarizing the verified result. Use ONLY exact numbers from VERIFIED_METRICS "
+                        "and AUDIT_FINDINGS. Do NOT create tables or compute new numbers."
+                    )
+                    note_usr = (
+                        f"QUESTION: {prompt}\n"
+                        f"VERIFIED_METRICS: {json.dumps([m.model_dump() for m in bundle.metrics])}\n"
+                        f"AUDIT_STATUS: {result_status}\n"
+                    )
+                    yield _sse("status", {"message": "Streaming Auditor Note..."})
+                    note_header = "\n\n### Auditor Note\n"
+                    yield _sse("delta", {"delta": note_header})
+
+                    t0 = _time.perf_counter()
+                    note_parts: List[str] = []
+                    reason_parts: List[str] = []
+                    token_count = 0
+                    finish_reason: Optional[str] = None
+
+                    for chunk in llama_client.chat_stream(
+                        messages=[{"role": "system", "content": note_sys}, {"role": "user", "content": note_usr}],
+                        temperature=0.0,
+                        max_tokens=256,
+                    ):
+                        ctype = chunk.get("type")
+                        if ctype == "reasoning":
+                            d = chunk.get("delta") or ""
+                            if d:
+                                token_count += 1
+                                reason_parts.append(d)
+                                elapsed = max(_time.perf_counter() - t0, 0.001)
+                                yield _sse("thinking", {"delta": d, "tokens": token_count, "tok_per_sec": round(token_count / elapsed, 1)})
+                        elif ctype == "content":
+                            d = chunk.get("delta") or ""
+                            if d:
+                                token_count += 1
+                                note_parts.append(d)
+                                elapsed = max(_time.perf_counter() - t0, 0.001)
+                                yield _sse("delta", {"delta": d, "tokens": token_count, "tok_per_sec": round(token_count / elapsed, 1)})
+                        elif ctype == "done":
+                            finish_reason = chunk.get("finish_reason")
+
+                    total_elapsed = max(_time.perf_counter() - t0, 0.001)
+                    note_text = "".join(note_parts).strip()
+                    gate_errors = verify_generated_prose(
+                        note_text, bundle, doc, summary,
+                        audit_run=audit_run, findings=findings,
+                        finish_reason=finish_reason, question=prompt,
+                    )
+                    if gate_errors or not note_text:
+                        v_stat = "DETERMINISTIC_ONLY"
+                        final_answer = deterministic_md
+                        yield _sse("replace", {"answer": final_answer})
+                    else:
+                        v_stat = "VERIFIED_PASS"
+                        final_answer = f"{deterministic_md}{note_header}{note_text}"
+
+                    stored_payload["verification_status"] = v_stat
+                    stored_payload["verifier_errors"] = gate_errors
+                    zt.audit_repo.log_qa_audit(
+                        qa_id=f"QA-{_uuid.uuid4().hex[:10]}",
+                        run_id=run_id,
+                        document_id=active_doc_id,
+                        question=prompt,
+                        planner_json=plan.model_dump(mode="json"),
+                        execution_bundle_json=bundle.model_dump(mode="json"),
+                        verifier_status=v_stat,
+                        verifier_errors=gate_errors,
+                        model_name="Ministral-3-14B-Reasoning-2512-Q4_K_M",
+                    )
+                    yield _sse("done", {
+                        "document_id": active_doc_id,
+                        "result_status": result_status,
+                        "verification_status": v_stat,
+                        "tokens": token_count,
+                        "tok_per_sec": round(token_count / total_elapsed, 1),
+                        "elapsed_s": round(total_elapsed, 2),
+                        "answer": final_answer,
+                        "reasoning": "".join(reason_parts) or None,
+                        "stored_data": stored_payload,
+                        "stage_a": stage_a_payload,
+                    })
+                    return
+
+                # Standalone non-document chat streams directly from Ministral 3 14B
+                messages = [
+                    {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ]
+                yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
 
                 t0 = _time.perf_counter()
                 ans_parts: List[str] = []

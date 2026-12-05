@@ -341,6 +341,7 @@ async function sendMessage() {
           turn.bodyEl.innerHTML = renderStreamingMarkdown(rawAnswer);
         }
         const badges = [];
+        if (data.verification_status) badges.push(statusPillHtml(data.verification_status));
         if (data.result_status) badges.push(statusPillHtml(`AUDIT: ${data.result_status}`));
         if (data.document_id) badges.push(`<span>Doc: <code>${escapeHtml(data.document_id)}</code></span>`);
         if (data.tokens != null) {

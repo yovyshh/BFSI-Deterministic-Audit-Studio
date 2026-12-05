@@ -667,26 +667,69 @@ def verify_generated_prose(
     return errors
 
 
+def render_markdown_from_bundle(
+    bundle: VerifiedExecutionBundle,
+    findings: List[Dict[str, Any]],
+    audit_run: Optional[Dict[str, Any]] = None,
+    currency: str = "",
+) -> str:
+    """Render a clean, deterministic Markdown report (tables, equations, status) purely in Python."""
+    overall = (audit_run or {}).get("overall_audit_status") or "REVIEW"
+    lines: List[str] = [f"## Audit & Reconciliation Report ({bundle.document_id})"]
+    meta_parts = [f"**Profile:** `{bundle.document_profile}`", f"**Audit Status:** {overall}"]
+    if currency:
+        meta_parts.append(f"**Currency:** `{currency}`")
+    lines.append(" · ".join(meta_parts))
+
+    if bundle.feasibility == "NOT_IN_EVIDENCE":
+        lines.append("")
+        lines.append(f"**Status: NOT_IN_EVIDENCE** — Missing required evidence: {', '.join(bundle.missing_evidence)}.")
+        return "\n".join(lines)
+
+    if bundle.false_premise_notes:
+        lines.append("")
+        lines.append(f"**False-Premise Notice:** {' '.join(bundle.false_premise_notes)}")
+
+    if bundle.metrics:
+        lines.append("")
+        lines.append("### Verified Computations")
+        lines.append("| Token | Step | Formula | Verified Value |")
+        lines.append("| --- | --- | --- | ---: |")
+        for m in bundle.metrics:
+            formula_clean = m.formula.replace("|", "/")
+            lines.append(f"| `{m.token}` | `{m.step_id}` | {formula_clean} | **{m.formatted}** |")
+
+    if bundle.evidence_rows:
+        lines.append("")
+        lines.append(f"### Matched Line Items ({len(bundle.evidence_rows)} rows)")
+        lines.append("| # | Section | Description | Amount |")
+        lines.append("| --- | --- | --- | ---: |")
+        for r in bundle.evidence_rows[:40]:
+            sl = str(r.get("sl_no") or r.get("row_uid") or "").replace("|", "/")
+            sec = str(r.get("section") or "").replace("|", "/")
+            desc = str(r.get("description") or "").replace("|", "/")
+            amt = "BLANK" if r.get("is_blank_amount") else str(r.get("amount") if r.get("amount") is not None else "0.00")
+            lines.append(f"| {sl} | {sec} | {desc} | {amt} |")
+        if len(bundle.evidence_rows) > 40:
+            lines.append(f"\n*Showing first 40 of {len(bundle.evidence_rows)} matched rows.*")
+
+    active_findings = [f for f in findings if f.get("status") in {"FAIL", "REVIEW", "PASS"}]
+    if active_findings:
+        lines.append("")
+        lines.append("### Deterministic Audit Findings")
+        for f in active_findings:
+            var_note = f" (variance: `{json.dumps(f.get('variance'))}`)" if f.get("variance") else ""
+            lines.append(f"- **{f.get('rule_id')}** — **{f.get('status')}**: {f.get('summary')}{var_note}")
+
+    return "\n".join(lines)
+
+
 def build_deterministic_fallback_report(
     bundle: VerifiedExecutionBundle,
     findings: List[Dict[str, Any]],
 ) -> str:
     """Fail-closed pure-Python report rendered directly from VerifiedExecutionBundle."""
-    lines: List[str] = [f"**Deterministic Audit Report ({bundle.document_id} · {bundle.document_profile})**"]
-    if bundle.feasibility == "NOT_IN_EVIDENCE":
-        lines.append(f"Status: NOT_IN_EVIDENCE — Missing required evidence: {', '.join(bundle.missing_evidence)}.")
-        return "\n".join(lines)
-    if bundle.false_premise_notes:
-        lines.append(f"False-Premise Notice: {' '.join(bundle.false_premise_notes)}")
-    if bundle.metrics:
-        lines.append("Verified Computations:")
-        for m in bundle.metrics:
-            lines.append(f"- [{m.token}] {m.formula}")
-    for f in findings:
-        if f.get("status") in {"FAIL", "REVIEW"}:
-            var_note = f" (variance={json.dumps(f.get('variance'))})" if f.get("variance") else ""
-            lines.append(f"- [{f.get('rule_id')} — {f.get('status')}] {f.get('summary')}{var_note}")
-    return "\n".join(lines)
+    return render_markdown_from_bundle(bundle, findings)
 
 
 class ZeroTrustQAPipeline:
