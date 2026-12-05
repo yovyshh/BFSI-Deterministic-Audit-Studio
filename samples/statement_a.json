@@ -1,0 +1,34 @@
+{
+  "document_id": "BANK_A",
+  "statement_id": "BANK_A",
+  "document_type": "bank_statement",
+  "account_reference": "XXXX1000",
+  "currency": "INR",
+  "opening_balance": "10000.00",
+  "reported_total_credits": "8000.00",
+  "reported_total_debits": "2500.00",
+  "reported_closing_balance": "15500.00",
+  "reported_transaction_count": 2,
+  "transactions": [
+    {
+      "transaction_id": "A001",
+      "date": "2026-12-01",
+      "description": "NEFT CR CUSTOMER A",
+      "reference": "REF-CMP-001",
+      "debit": "0.00",
+      "credit": "8000.00",
+      "running_balance": "18000.00",
+      "extraction_confidence": 0.99
+    },
+    {
+      "transaction_id": "A002",
+      "date": "2026-12-02",
+      "description": "UPI DR VENDOR B",
+      "reference": "REF-CMP-002",
+      "debit": "2500.00",
+      "credit": "0.00",
+      "running_balance": "15500.00",
+      "extraction_confidence": 0.99
+    }
+  ]
+}

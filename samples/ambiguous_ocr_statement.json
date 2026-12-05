@@ -1,0 +1,39 @@
+{
+  "document_id": "STMT_AMBIGUOUS_OCR",
+  "statement_id": "STMT_AMBIGUOUS_OCR",
+  "account_reference": "XXXX6677",
+  "currency": "INR",
+  "opening_balance": "10000.00",
+  "reported_total_credits": "3000.00",
+  "reported_total_debits": "1000.00",
+  "reported_closing_balance": "12000.00",
+  "reported_transaction_count": 2,
+  "transactions": [
+    {
+      "transaction_id": "T801",
+      "date": "2026-12-01",
+      "description": "UPI CREDIT [ILLEGIBLE] RECEIPT",
+      "reference": "UPI801",
+      "debit": "0.00",
+      "credit": "3000.00",
+      "running_balance": "13000.00",
+      "source_page": 1,
+      "source_bbox": [64.0, 310.0, 1700.0, 335.0],
+      "raw_extracted_text": "2026-12-01 UP1801 [ILLEGIBLE] 3000.00 13000.00",
+      "extraction_method": "ocr_scan",
+      "extraction_confidence": 0.61
+    },
+    {
+      "transaction_id": "T802",
+      "date": "2026-12-02",
+      "description": "UPI DEBIT",
+      "reference": "UPI802",
+      "debit": "1000.00",
+      "credit": "0.00",
+      "running_balance": "12000.00",
+      "source_page": 1,
+      "extraction_method": "ocr_scan",
+      "extraction_confidence": 0.98
+    }
+  ]
+}

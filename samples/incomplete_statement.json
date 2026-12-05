@@ -1,0 +1,20 @@
+{
+  "document_id": "STMT_INCOMPLETE",
+  "statement_id": "STMT_INCOMPLETE",
+  "account_reference": "XXXX0002",
+  "currency": "INR",
+  "opening_balance": null,
+  "reported_closing_balance": "15000.00",
+  "transactions": [
+    {
+      "transaction_id": "T701",
+      "date": "2026-12-01",
+      "description": "MISSING AMOUNT ROW",
+      "reference": "REF701",
+      "debit": null,
+      "credit": null,
+      "running_balance": null,
+      "extraction_confidence": 0.92
+    }
+  ]
+}

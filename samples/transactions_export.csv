@@ -1,0 +1,3 @@
+transaction_id,date,description,reference,debit,credit,running_balance,currency,account_reference,opening_balance,reported_closing_balance
+C001,2026-12-01,NEFT CR SALARY,NEFT001,0.00,50000.00,60000.00,INR,XXXX2222,10000.00,55000.00
+C002,2026-12-02,UPI DR RENT,UPI002,5000.00,0.00,55000.00,INR,XXXX2222,10000.00,55000.00

@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Runtime SQLite knowledge store, logs, and user uploads
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.log
+data/uploads/
+reports/*.json
+
+# Model weights & binaries
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

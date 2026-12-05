@@ -1,0 +1,72 @@
+{
+  "document_id": "STMT001",
+  "statement_id": "STMT001",
+  "document_type": "bank_statement",
+  "account_reference": "XXXX1234",
+  "currency": "INR",
+  "statement_period": "2026-12-01 to 2026-12-10",
+  "opening_balance": "100000.00",
+  "reported_total_credits": "45500.50",
+  "reported_total_debits": "18250.25",
+  "reported_closing_balance": "127250.25",
+  "reported_transaction_count": 4,
+  "expected_references": ["UPI26120101", "NEFT26120302", "IMPS26120503", "RTGS26120804"],
+  "transactions": [
+    {
+      "transaction_id": "T001",
+      "date": "2026-12-01",
+      "description": "UPI CR CLIENT RECEIPT ALPHA CORP",
+      "reference": "UPI26120101",
+      "debit": "0.00",
+      "credit": "25000.00",
+      "running_balance": "125000.00",
+      "currency": "INR",
+      "source_page": 1,
+      "source_bbox": [60.0, 220.0, 1720.0, 245.0],
+      "raw_extracted_text": "2026-12-01 UPI26120101 UPI CR CLIENT RECEIPT 25000.00 125000.00",
+      "extraction_confidence": 0.99
+    },
+    {
+      "transaction_id": "T002",
+      "date": "2026-12-03",
+      "description": "NEFT DR OFFICE RENT PAYOUT",
+      "reference": "NEFT26120302",
+      "debit": "15000.00",
+      "credit": "0.00",
+      "running_balance": "110000.00",
+      "currency": "INR",
+      "source_page": 1,
+      "source_bbox": [60.0, 260.0, 1720.0, 285.0],
+      "raw_extracted_text": "2026-12-03 NEFT26120302 NEFT DR OFFICE RENT 15000.00 110000.00",
+      "extraction_confidence": 0.98
+    },
+    {
+      "transaction_id": "T003",
+      "date": "2026-12-05",
+      "description": "IMPS CR CONSULTING MILESTONE",
+      "reference": "IMPS26120503",
+      "debit": "0.00",
+      "credit": "20500.50",
+      "running_balance": "130500.50",
+      "currency": "INR",
+      "source_page": 1,
+      "source_bbox": [60.0, 300.0, 1720.0, 325.0],
+      "raw_extracted_text": "2026-12-05 IMPS26120503 IMPS CR CONSULTING 20500.50 130500.50",
+      "extraction_confidence": 0.97
+    },
+    {
+      "transaction_id": "T004",
+      "date": "2026-12-08",
+      "description": "RTGS DR CLOUD INFRASTRUCTURE",
+      "reference": "RTGS26120804",
+      "debit": "3250.25",
+      "credit": "0.00",
+      "running_balance": "127250.25",
+      "currency": "INR",
+      "source_page": 1,
+      "source_bbox": [60.0, 340.0, 1720.0, 365.0],
+      "raw_extracted_text": "2026-12-08 RTGS26120804 RTGS DR CLOUD 3250.25 127250.25",
+      "extraction_confidence": 0.99
+    }
+  ]
+}

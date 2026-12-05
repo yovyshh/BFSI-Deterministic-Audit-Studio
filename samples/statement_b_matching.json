@@ -1,0 +1,34 @@
+{
+  "document_id": "CASHBOOK_MATCH",
+  "statement_id": "CASHBOOK_MATCH",
+  "document_type": "cash_book",
+  "account_reference": "XXXX1000",
+  "currency": "INR",
+  "opening_balance": "10000.00",
+  "reported_total_credits": "8000.00",
+  "reported_total_debits": "2500.00",
+  "reported_closing_balance": "15500.00",
+  "reported_transaction_count": 2,
+  "transactions": [
+    {
+      "transaction_id": "CB001",
+      "date": "2026-12-01",
+      "description": "Customer A Settlement",
+      "reference": "REF-CMP-001",
+      "debit": "0.00",
+      "credit": "8000.00",
+      "running_balance": "18000.00",
+      "extraction_confidence": 1.0
+    },
+    {
+      "transaction_id": "CB002",
+      "date": "2026-12-02",
+      "description": "Vendor B Bill Paid",
+      "reference": "REF-CMP-002",
+      "debit": "2500.00",
+      "credit": "0.00",
+      "running_balance": "15500.00",
+      "extraction_confidence": 1.0
+    }
+  ]
+}

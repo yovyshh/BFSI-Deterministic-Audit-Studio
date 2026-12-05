@@ -1,0 +1,248 @@
+"""
+Docling Document & Table Extraction Adapter (`DoclingOCRAdapter`).
+
+Uses IBM Docling (`DocumentConverter` with RapidOCR + TableFormer) to extract
+high-accuracy layout, tables, and text from financial statement images and PDFs.
+Pairs Docling's exact OCR/table extraction with Ministral-3-14B-Reasoning-2512
+(when online) or a deterministic table parser (when offline) to emit canonical
+FinancialDocument payloads.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from extraction.ocr_interface import BaseOCRAdapter, OCRPageResult
+
+logger = logging.getLogger("bfsi_engine.docling")
+
+
+def is_docling_available() -> bool:
+    """Return True if the `docling` package is importable."""
+    try:
+        import docling  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class DoclingOCRAdapter(BaseOCRAdapter):
+    """
+    Production OCR & table extraction adapter backed by Docling.
+
+    Implements `BaseOCRAdapter.extract_pages` and `extract_structured_document`
+    for images and complex/scanned PDFs.
+    """
+
+    engine_name = "docling"
+
+    _DOCLING_TO_JSON_SYSTEM_PROMPT = (
+        "You are a precision financial statement structuring engine. "
+        "Convert the Docling-extracted bank statement Markdown/tables into ONE valid JSON object. "
+        "NEVER invent numbers, NEVER recalculate or force-balance totals, and NEVER omit duplicate rows. "
+        "Return ONLY valid JSON with no markdown fences or commentary."
+    )
+
+    def __init__(self, llama_client: Optional[Any] = None) -> None:
+        self.llama_client = llama_client
+        self._converter: Optional[Any] = None
+
+    def _get_converter(self) -> Any:
+        if self._converter is None:
+            from docling.document_converter import DocumentConverter
+
+            self._converter = DocumentConverter()
+        return self._converter
+
+    def _convert_to_markdown(self, file_path: Path) -> str:
+        conv = self._get_converter()
+        res = conv.convert(str(file_path))
+        return res.document.export_to_markdown() or ""
+
+    @staticmethod
+    def _parse_markdown_deterministic(
+        md_text: str,
+        doc_id: str,
+        source_filename: str,
+        engine_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Deterministic fallback parser for Docling Markdown tables when no LLM is online.
+        Extracts header fields and Markdown pipe-table rows without fabricating values.
+        """
+        from integrations.llama_server_client import _clean_money_str, _normalize_date_str
+
+        def _match(pattern: str) -> Optional[str]:
+            m = re.search(pattern, md_text, flags=re.IGNORECASE)
+            return m.group(1).strip() if m else None
+
+        account_ref = _match(r"Account\s*(?:No\.?|Number|Reference)\s*[:|]\s*([A-Z0-9X\-]+)") or ""
+        currency = (_match(r"Currency\s*[:|]\s*([A-Z]{3})") or "INR").upper()
+        opening = _clean_money_str(_match(r"Opening\s+Balance\s*[:|]\s*([^\n|]+)"))
+        closing = _clean_money_str(_match(r"(?:Reported\s+)?Closing\s+Balance\s*[:|]\s*([^\n|]+)"))
+
+        txns: List[Dict[str, Any]] = []
+        seq = 1
+        header_cols: List[str] = []
+
+        for raw_line in md_text.splitlines():
+            line = raw_line.strip()
+            if not (line.startswith("|") and line.endswith("|")):
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if not cells or all(set(c) <= {"-", ":"} for c in cells):
+                continue
+
+            lower_cells = [c.lower() for c in cells]
+            if any("date" in c for c in lower_cells) and any("description" in c or "particular" in c for c in lower_cells):
+                header_cols = lower_cells
+                continue
+
+            if not header_cols or len(cells) != len(header_cols):
+                continue
+
+            row_map = dict(zip(header_cols, cells))
+            desc = next((row_map[k] for k in header_cols if "description" in k or "particular" in k), "")
+            desc_l = desc.lower()
+            if desc_l.startswith("opening balance") or desc_l.startswith("transaction totals"):
+                continue
+
+            date_raw = next((row_map[k] for k in header_cols if "date" in k), "")
+            ref_raw = next((row_map[k] for k in header_cols if "ref" in k or "cheque" in k), "")
+            debit_raw = next((row_map[k] for k in header_cols if "debit" in k or "withdraw" in k), None)
+            credit_raw = next((row_map[k] for k in header_cols if "credit" in k or "deposit" in k), None)
+            bal_raw = next((row_map[k] for k in header_cols if "balance" in k), None)
+
+            date_str = _normalize_date_str(date_raw)
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+                continue
+
+            debit = _clean_money_str(debit_raw, default_zero=True) or "0.00"
+            credit = _clean_money_str(credit_raw, default_zero=True) or "0.00"
+            bal = _clean_money_str(bal_raw, default_zero=False)
+            ref = None if not ref_raw or ref_raw.lower() in {"-", "—", "–", "n/a"} else ref_raw
+
+            txns.append(
+                {
+                    "transaction_id": f"DOC_{seq:04d}",
+                    "document_id": doc_id,
+                    "date": date_str,
+                    "description": desc,
+                    "reference": ref,
+                    "debit": debit,
+                    "credit": credit,
+                    "running_balance": bal,
+                    "currency": currency,
+                    "source_page": 1,
+                    "source_bbox": None,
+                    "raw_extracted_text": line,
+                    "extraction_method": f"docling:{engine_name}",
+                    "extraction_confidence": 0.92,
+                }
+            )
+            seq += 1
+
+        if not txns and opening is None and closing is None:
+            return None
+
+        return {
+            "document_id": doc_id,
+            "statement_id": doc_id,
+            "document_type": "bank_statement",
+            "account_reference": account_ref,
+            "currency": currency,
+            "opening_balance": opening,
+            "reported_closing_balance": closing,
+            "extraction_method": f"docling:{engine_name}",
+            "source_filename": source_filename,
+            "transactions": txns,
+        }
+
+    def extract_structured_document(
+        self,
+        file_path: Path,
+        document_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Extract document via Docling, then structure into canonical FinancialDocument dict
+        using Ministral-3-14B-Reasoning-2512 (if online) or deterministic table parsing.
+        """
+        from integrations.llama_server_client import VisionOCRAdapter, _parse_structured_vision_json
+
+        path = Path(file_path)
+        doc_id = document_id or path.stem.upper()
+        try:
+            md_text = self._convert_to_markdown(path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Docling conversion failed for %s: %s", path.name, exc)
+            return None
+
+        if not md_text.strip():
+            return None
+
+        if self.llama_client is not None and self.llama_client.health().get("status") == "online":
+            try:
+                user_prompt = (
+                    f"{VisionOCRAdapter._STRUCTURED_JSON_USER_PROMPT}\n\n"
+                    f"DOCLING_EXTRACTED_MARKDOWN:\n{md_text}"
+                )
+                res = self.llama_client.chat(
+                    messages=[
+                        {"role": "system", "content": self._DOCLING_TO_JSON_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.0,
+                    max_tokens=3072,
+                    timeout=180.0,
+                )
+                parsed = _parse_structured_vision_json(
+                    raw_text=res.content,
+                    doc_id=doc_id,
+                    source_filename=path.name,
+                    engine_name="docling_ministral3_14b",
+                )
+                if parsed and parsed.get("transactions"):
+                    parsed["extraction_method"] = "docling:ministral3_14b"
+                    return parsed
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Ministral-3 structuring of Docling output failed: %s", exc)
+
+        return self._parse_markdown_deterministic(
+            md_text=md_text,
+            doc_id=doc_id,
+            source_filename=path.name,
+            engine_name="deterministic_table",
+        )
+
+    def extract_pages(self, file_path: Path) -> List[OCRPageResult]:
+        path = Path(file_path)
+        try:
+            md_text = self._convert_to_markdown(path)
+            lines = [
+                {"page": 1, "text": ln.strip(), "bbox": None, "confidence": 0.92}
+                for ln in md_text.splitlines()
+                if ln.strip()
+            ]
+            return [
+                OCRPageResult(
+                    page_number=1,
+                    raw_text=md_text,
+                    lines=lines,
+                    mean_confidence=0.92 if lines else 0.0,
+                    engine_name=self.engine_name,
+                )
+            ]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Docling extract_pages failed for %s: %s", path.name, exc)
+            return [
+                OCRPageResult(
+                    page_number=1,
+                    raw_text="",
+                    lines=[],
+                    mean_confidence=0.0,
+                    engine_name=f"{self.engine_name}_error",
+                )
+            ]

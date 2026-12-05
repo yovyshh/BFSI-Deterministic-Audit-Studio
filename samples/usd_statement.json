@@ -1,0 +1,35 @@
+{
+  "document_id": "STMT_USD",
+  "statement_id": "STMT_USD",
+  "account_reference": "USD-9988",
+  "currency": "USD",
+  "opening_balance": "5000.00",
+  "reported_total_credits": "1250.50",
+  "reported_total_debits": "300.25",
+  "reported_closing_balance": "5950.25",
+  "reported_transaction_count": 2,
+  "transactions": [
+    {
+      "transaction_id": "U001",
+      "date": "2026-12-01",
+      "description": "WIRE CR CLIENT USD",
+      "reference": "WIRE001",
+      "debit": "0.00",
+      "credit": "1250.50",
+      "running_balance": "6250.50",
+      "currency": "USD",
+      "extraction_confidence": 0.99
+    },
+    {
+      "transaction_id": "U002",
+      "date": "2026-12-02",
+      "description": "CARD DR SAAS FEE",
+      "reference": "CARD002",
+      "debit": "300.25",
+      "credit": "0.00",
+      "running_balance": "5950.25",
+      "currency": "USD",
+      "extraction_confidence": 0.99
+    }
+  ]
+}

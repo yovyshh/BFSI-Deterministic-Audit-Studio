@@ -1,0 +1,57 @@
+{
+  "document_id": "STMT_DISCREPANT",
+  "statement_id": "STMT_DISCREPANT",
+  "account_reference": "XXXX5678",
+  "currency": "INR",
+  "opening_balance": "190819.00",
+  "reported_total_credits": "48644.00",
+  "reported_total_debits": "18186.75",
+  "reported_closing_balance": "222126.25",
+  "reported_transaction_count": 4,
+  "transactions": [
+    {
+      "transaction_id": "T101",
+      "date": "2026-12-01",
+      "description": "UPI DR FUEL & FLEET EXPENSE",
+      "reference": "UPI00141976401",
+      "debit": "8987.75",
+      "credit": "0.00",
+      "running_balance": "181831.25",
+      "source_page": 1,
+      "extraction_confidence": 0.98
+    },
+    {
+      "transaction_id": "T102",
+      "date": "2026-12-04",
+      "description": "UPI DR LOGISTICS DISBURSAL",
+      "reference": "UPI00154948002",
+      "debit": "9199.00",
+      "credit": "0.00",
+      "running_balance": "172632.25",
+      "source_page": 1,
+      "extraction_confidence": 0.99
+    },
+    {
+      "transaction_id": "T103",
+      "date": "2026-12-06",
+      "description": "UPI CR INTERNAL FUND INFLOW",
+      "reference": "UPI00150374804",
+      "debit": "0.00",
+      "credit": "11181.00",
+      "running_balance": "183813.25",
+      "source_page": 1,
+      "extraction_confidence": 0.98
+    },
+    {
+      "transaction_id": "T104",
+      "date": "2026-12-09",
+      "description": "CDM CASH DEPOSIT RECEIPT",
+      "reference": "CSH00190166505",
+      "debit": "0.00",
+      "credit": "37463.00",
+      "running_balance": "221276.25",
+      "source_page": 1,
+      "extraction_confidence": 0.99
+    }
+  ]
+}

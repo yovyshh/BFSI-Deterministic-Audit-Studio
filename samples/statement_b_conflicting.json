@@ -1,0 +1,34 @@
+{
+  "document_id": "CASHBOOK_CONFLICT",
+  "statement_id": "CASHBOOK_CONFLICT",
+  "document_type": "cash_book",
+  "account_reference": "XXXX1000",
+  "currency": "INR",
+  "opening_balance": "10000.00",
+  "reported_total_credits": "8500.00",
+  "reported_total_debits": "1000.00",
+  "reported_closing_balance": "17500.00",
+  "reported_transaction_count": 2,
+  "transactions": [
+    {
+      "transaction_id": "CB101",
+      "date": "2026-12-01",
+      "description": "Customer A Settlement (Conflict Amount)",
+      "reference": "REF-CMP-001",
+      "debit": "0.00",
+      "credit": "8500.00",
+      "running_balance": "18500.00",
+      "extraction_confidence": 1.0
+    },
+    {
+      "transaction_id": "CB102",
+      "date": "2026-12-03",
+      "description": "Missing From Bank Entry",
+      "reference": "REF-CMP-999",
+      "debit": "1000.00",
+      "credit": "0.00",
+      "running_balance": "17500.00",
+      "extraction_confidence": 1.0
+    }
+  ]
+}

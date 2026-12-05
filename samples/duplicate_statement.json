@@ -1,0 +1,63 @@
+{
+  "document_id": "STMT_DUP",
+  "statement_id": "STMT_DUP",
+  "account_reference": "XXXX7788",
+  "currency": "INR",
+  "opening_balance": "200000.00",
+  "reported_total_credits": "50000.00",
+  "reported_total_debits": "40000.00",
+  "reported_closing_balance": "210000.00",
+  "reported_transaction_count": 5,
+  "transactions": [
+    {
+      "transaction_id": "T301",
+      "date": "2026-12-02",
+      "description": "NEFT CR INVOICE 881",
+      "reference": "NEFT881001",
+      "debit": "0.00",
+      "credit": "50000.00",
+      "running_balance": "250000.00",
+      "extraction_confidence": 0.99
+    },
+    {
+      "transaction_id": "T302",
+      "date": "2026-12-03",
+      "description": "NEFT DR SUPPLIER PAYOUT",
+      "reference": "NEFT99001122",
+      "debit": "15000.00",
+      "credit": "0.00",
+      "running_balance": "235000.00",
+      "extraction_confidence": 0.98
+    },
+    {
+      "transaction_id": "T303",
+      "date": "2026-12-03",
+      "description": "NEFT DR SUPPLIER PAYOUT",
+      "reference": "NEFT99001122",
+      "debit": "15000.00",
+      "credit": "0.00",
+      "running_balance": "220000.00",
+      "extraction_confidence": 0.98
+    },
+    {
+      "transaction_id": "T304",
+      "date": "2026-12-05",
+      "description": "UPI DR COURIER CHARGE",
+      "reference": "UPI55001",
+      "debit": "5000.00",
+      "credit": "0.00",
+      "running_balance": "215000.00",
+      "extraction_confidence": 0.97
+    },
+    {
+      "transaction_id": "T305",
+      "date": "2026-12-05",
+      "description": "UPI DR COURIER CHARGE BATCH 2",
+      "reference": "UPI55002",
+      "debit": "5000.00",
+      "credit": "0.00",
+      "running_balance": "210000.00",
+      "extraction_confidence": 0.97
+    }
+  ]
+}

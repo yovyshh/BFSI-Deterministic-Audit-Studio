@@ -1,0 +1,46 @@
+{
+  "document_id": "STMT_RB_ERR",
+  "statement_id": "STMT_RB_ERR",
+  "account_reference": "XXXX3344",
+  "currency": "INR",
+  "opening_balance": "50000.00",
+  "reported_total_credits": "12000.00",
+  "reported_total_debits": "7000.00",
+  "reported_closing_balance": "55000.00",
+  "reported_transaction_count": 3,
+  "transactions": [
+    {
+      "transaction_id": "T201",
+      "date": "2026-12-01",
+      "description": "NEFT CR RETAINER",
+      "reference": "NEFT201",
+      "debit": "0.00",
+      "credit": "12000.00",
+      "running_balance": "62000.00",
+      "source_page": 1,
+      "extraction_confidence": 0.99
+    },
+    {
+      "transaction_id": "T202",
+      "date": "2026-12-02",
+      "description": "UPI DR VENDOR PAYMENT",
+      "reference": "UPI202",
+      "debit": "5000.00",
+      "credit": "0.00",
+      "running_balance": "57500.00",
+      "source_page": 1,
+      "extraction_confidence": 0.98
+    },
+    {
+      "transaction_id": "T203",
+      "date": "2026-12-03",
+      "description": "UPI DR UTILITIES",
+      "reference": "UPI203",
+      "debit": "2000.00",
+      "credit": "0.00",
+      "running_balance": "55500.00",
+      "source_page": 1,
+      "extraction_confidence": 0.99
+    }
+  ]
+}

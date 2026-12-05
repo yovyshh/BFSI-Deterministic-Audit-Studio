@@ -1,0 +1,28 @@
+{
+  "document_id": "STMT_INVALID",
+  "statement_id": "STMT_INVALID",
+  "account_reference": "XXXX0001",
+  "currency": "INR",
+  "opening_balance": "10000.00",
+  "reported_closing_balance": "11000.00",
+  "transactions": [
+    {
+      "transaction_id": "T601",
+      "date": "2026-13-45",
+      "description": "BAD DATE AND NEGATIVE DEBIT",
+      "reference": "REF601",
+      "debit": "-500.00",
+      "credit": "0.00",
+      "extraction_confidence": 0.95
+    },
+    {
+      "transaction_id": "T602",
+      "date": "2026-12-02",
+      "description": "BOTH DEBIT AND CREDIT POSITIVE",
+      "reference": "REF602",
+      "debit": "200.00",
+      "credit": "700.00",
+      "extraction_confidence": 0.95
+    }
+  ]
+}

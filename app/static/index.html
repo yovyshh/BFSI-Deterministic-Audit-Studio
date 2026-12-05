@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BFSI Deterministic Audit Studio · Ministral-3 AuditV4</title>
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">BFSI</div>
+      <div>
+        <div class="brand-title">BFSI Deterministic Audit Studio</div>
+        <div class="brand-sub">Compute-First Decimal Engine · Ministral-3 14B Reasoning</div>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="llm-mode-toggle" title="Toggle between live Ministral-3 AuditV4 explanations and offline deterministic MockLLMAdapter">
+        <label class="switch">
+          <input type="checkbox" id="useLlmToggle" checked />
+          <span class="slider"></span>
+        </label>
+        <span class="toggle-label">AuditV4 Live LLM</span>
+      </div>
+
+      <div class="runtime-pill" id="runtimePill">
+        <span class="dot dot-offline" id="runtimeDot"></span>
+        <span id="runtimeText">llama-server: checking...</span>
+      </div>
+
+      <button class="btn btn-secondary btn-sm" id="btnStartModel">Start Model</button>
+      <button class="btn btn-ghost btn-sm" id="btnStopModel" style="display:none;">Stop Model</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <section class="panel">
+        <h2 class="panel-title">1. Quick-Load BFSI Samples</h2>
+        <div class="stack-sm">
+          <select id="sampleSelect" class="input"></select>
+          <select id="sampleProfile" class="input"></select>
+          <button class="btn btn-secondary" id="btnRunSample">Run Sample Pipeline</button>
+        </div>
+      </section>
+
+      <section class="panel panel-grow">
+        <div class="panel-header-row">
+          <h2 class="panel-title">2. Knowledge Store</h2>
+          <button class="btn btn-ghost btn-xs" id="btnRefreshDocs">Refresh</button>
+        </div>
+        <div id="docList" class="doc-list">
+          <div class="empty-state">No documents ingested yet. Upload in Audit Chat or run a sample.</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <nav class="tabs">
+        <button class="tab active" data-tab="chat">Audit Chat</button>
+        <button class="tab" data-tab="dashboard">Audit Dashboard</button>
+        <button class="tab" data-tab="qa">Evidence-Grounded Q&amp;A</button>
+        <button class="tab" data-tab="compare">Cross-Document Compare</button>
+        <button class="tab" data-tab="taxonomy">7-Domain Audit Workbench</button>
+        <button class="tab" data-tab="model">AuditV4 Model Runner (Text + Vision)</button>
+      </nav>
+
+      <div id="toastBanner" class="toast" style="display:none;"></div>
+
+      <!-- Tab 0: Unified Prompt-Routed Audit Chat -->
+      <section class="tab-panel active" id="tab-chat">
+        <div class="card qa-card">
+          <div class="card-header">
+            <div>
+              <h3>BFSI Audit Chat (Prompt-Routed Engine + Stored SQLite Data)</h3>
+              <div class="muted">Upload a statement or pick a stored doc, then ask anything — the engine runs, stores verified data in SQLite, and Ministral-3-14B answers from stored results.</div>
+            </div>
+            <div class="chat-header-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnNewChat">+ New Chat</button>
+              <button type="button" class="btn btn-ghost btn-sm timer-pill" id="btnTimeElapsed" title="Click to toggle per-stage timing breakdown">
+                &#9201; <span id="timerValue">0.0s</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="chat-doc-bar">
+            <label class="muted">Active Doc:</label>
+            <select id="chatDocSelect" class="input input-sm">
+              <option value="">(None — attach a file or ask a banking audit question)</option>
+            </select>
+            <span id="chatAttachedChip" class="badge badge-info" style="display:none;"></span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnChatClearFile" style="display:none;">Remove File</button>
+          </div>
+
+          <div class="quick-chips">
+            <button type="button" class="chip chat-chip" data-q="Does this statement reconcile?">Does it reconcile?</button>
+            <button type="button" class="chip chat-chip" data-q="Are there any duplicate transactions?">Check duplicates</button>
+            <button type="button" class="chip chat-chip" data-q="What is the total deposit and total withdrawal?">Total deposits &amp; withdrawals</button>
+            <button type="button" class="chip chat-chip" data-q="Run TRANSACTION_VALIDATION profile on this statement">Run TRANSACTION_VALIDATION</button>
+            <button type="button" class="chip chat-chip" data-q="Based on RBI IRAC norms, if DPD is 95 on a 10000000 secured loan with 0.4% provision, is it NPA and what is the shortfall?">RBI IRAC 95-DPD NPA</button>
+          </div>
+
+          <div id="mainChatFeed" class="chat-feed chat-feed-tall">
+            <div class="empty-state">Upload or drop a document (JSON, CSV, PDF, or Image) or select one above, then ask e.g. <code>"Does this statement reconcile?"</code>.</div>
+          </div>
+
+          <div id="chatPreviewBox" class="chat-preview-box" style="display:none;"></div>
+
+          <form id="mainChatForm" class="chat-composer">
+            <label class="btn btn-secondary btn-sm" title="Attach JSON, CSV, PDF, or Bank Statement Image">
+              &#128206; Upload Doc
+              <input type="file" id="chatFileInput" accept=".json,.csv,.pdf,.png,.jpg,.jpeg,.webp" hidden />
+            </label>
+            <input type="text" id="mainChatInput" class="input" placeholder="Ask anything (e.g., 'Does this statement reconcile?' or upload a file and ask)..." required />
+            <button type="submit" class="btn btn-primary" id="btnSendMainChat">Send</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab 1: Audit Dashboard -->
+      <section class="tab-panel" id="tab-dashboard">
+        <div id="dashboardEmpty" class="hero-empty">
+          <h3>Select or Ingest a Financial Document</h3>
+          <p>Run any sample from the left sidebar (e.g., <code>valid_statement.json</code> or <code>discrepant_statement.json</code>) or upload your own JSON, CSV, PDF, or statement image.</p>
+        </div>
+
+        <div id="dashboardContent" style="display:none;">
+          <div class="doc-header-bar">
+            <div>
+              <div class="doc-title-row">
+                <h1 id="dashDocId">—</h1>
+                <span class="badge" id="dashAuditBadge">—</span>
+                <span class="badge badge-muted" id="dashVersionBadge">v1</span>
+                <span class="badge badge-muted" id="dashQualityBadge">—</span>
+              </div>
+              <div class="doc-meta" id="dashMeta">—</div>
+            </div>
+            <div class="doc-actions">
+              <select id="rerunProfile" class="input input-sm"></select>
+              <button class="btn btn-secondary btn-sm" id="btnRerunAudit">Re-run Audit</button>
+              <a class="btn btn-primary btn-sm" id="btnDownloadReport" href="#" target="_blank">Export JSON Report</a>
+            </div>
+          </div>
+
+          <!-- 4-Stage Pipeline Strip -->
+          <div class="pipeline-strip" id="pipelineStrip"></div>
+
+          <!-- KPI Cards -->
+          <div class="kpi-grid" id="kpiGrid"></div>
+
+          <!-- Audit Findings -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Deterministic Audit Findings</h3>
+              <span class="muted" id="findingsSubtitle"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>Status</th>
+                    <th>Severity</th>
+                    <th>Expected / Actual / Variance</th>
+                    <th>Summary &amp; Evidence</th>
+                  </tr>
+                </thead>
+                <tbody id="findingsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Transactions Ledger -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Transactions Ledger</h3>
+              <input type="text" id="txnFilterInput" class="input input-sm" placeholder="Filter by description, ref, or ID..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Date</th>
+                    <th>Description</th>
+                    <th>Reference</th>
+                    <th class="num">Debit</th>
+                    <th class="num">Credit</th>
+                    <th class="num">Running Bal</th>
+                    <th class="num">Conf</th>
+                  </tr>
+                </thead>
+                <tbody id="txnsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Evidence-Grounded Q&A -->
+      <section class="tab-panel" id="tab-qa">
+        <div class="card qa-card">
+          <div class="card-header">
+            <div>
+              <h3>Stage-B Evidence-Grounded Q&amp;A</h3>
+              <div class="muted">Active Doc: <strong id="qaActiveDoc">None</strong> · Numbers come strictly from SQLite / Decimal engine; AuditV4 explains verified evidence only.</div>
+            </div>
+            <div class="qa-compare-picker">
+              <label class="muted">Compare with:</label>
+              <select id="qaCompareDoc" class="input input-sm">
+                <option value="">(None)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="quick-chips">
+            <button class="chip" data-q="What is the total deposit?">Total deposits?</button>
+            <button class="chip" data-q="Does this statement reconcile?">Does this reconcile?</button>
+            <button class="chip" data-q="Show all withdrawals above 10000">Withdrawals &gt; 10,000</button>
+            <button class="chip" data-q="What would the closing balance be if transaction T002 were excluded?">What-if exclude T002</button>
+            <button class="chip" data-q="Are there any duplicate transactions?">Check duplicates</button>
+          </div>
+
+          <div id="qaFeed" class="chat-feed">
+            <div class="empty-state">Ask a financial or audit question about the selected document.</div>
+          </div>
+
+          <form id="qaForm" class="chat-composer">
+            <input type="text" id="qaInput" class="input" placeholder="Ask a grounded question (e.g., Does this statement reconcile?)..." required />
+            <button type="submit" class="btn btn-primary" id="btnAskQa">Ask Engine</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab 3: Cross-Document Compare -->
+      <section class="tab-panel" id="tab-compare">
+        <div class="card">
+          <div class="card-header">
+            <h3>Deterministic Cross-Document Reconciliation</h3>
+            <span class="muted">Compares normalized transactions by reference, date, and Decimal amount.</span>
+          </div>
+          <div class="compare-controls">
+            <div>
+              <label class="field-label">Primary (Left) Document</label>
+              <select id="cmpLeft" class="input"></select>
+            </div>
+            <div>
+              <label class="field-label">Comparison (Right) Document</label>
+              <select id="cmpRight" class="input"></select>
+            </div>
+            <div class="compare-btn-wrap">
+              <button class="btn btn-primary" id="btnRunCompare">Run Deterministic Comparison</button>
+            </div>
+          </div>
+          <div id="compareResult" class="compare-result">
+            <div class="empty-state">Ingest at least two documents (e.g., <code>statement_a.json</code> and <code>statement_b_conflicting.json</code>) to run comparison.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: AuditV4 Model Runner (Text + Vision) -->
+      <section class="tab-panel" id="tab-model">
+        <div class="card qa-card">
+          <div class="card-header">
+            <div>
+              <h3>Ministral-3 14B Reasoning Direct Runner (Text + Vision)</h3>
+              <div class="muted">Runs directly against local <code>Ministral-3-14B-Reasoning-2512-Q4_K_M.gguf</code> + BF16 multimodal vision projector.</div>
+            </div>
+            <div class="model-params">
+              <label class="muted">Temp <input type="number" id="modelTemp" class="input input-xs" value="0.2" step="0.1" min="0" max="1.5" /></label>
+              <label class="muted">Max Tokens <input type="number" id="modelMaxTokens" class="input input-xs" value="1536" step="128" min="128" max="4096" /></label>
+              <button class="btn btn-ghost btn-sm" id="btnClearModelChat">Clear Chat</button>
+            </div>
+          </div>
+
+          <details class="sys-prompt-box">
+            <summary>System Prompt (loaded from <code>system_prompt_bfsi.txt</code>)</summary>
+            <textarea id="modelSystemPrompt" class="input sys-textarea" rows="6"></textarea>
+          </details>
+
+          <div class="vision-bar">
+            <label class="btn btn-secondary btn-sm">
+              Attach Image
+              <input type="file" id="modelImageInput" accept=".png,.jpg,.jpeg,.webp" hidden />
+            </label>
+            <select id="evalImageSelect" class="input input-sm">
+              <option value="">Or pick evaluation image...</option>
+            </select>
+            <button class="btn btn-ghost btn-sm" id="btnClearImage" style="display:none;">Remove Image</button>
+            <div id="imagePreviewWrap" class="image-preview-wrap" style="display:none;">
+              <img id="imagePreview" alt="Attached financial image" />
+              <span id="imagePreviewName" class="muted"></span>
+            </div>
+          </div>
+
+          <div id="modelChatFeed" class="chat-feed">
+            <div class="empty-state">Ask any BFSI reasoning question or attach a financial statement image to test Ministral-3 AuditV4 directly.</div>
+          </div>
+
+          <form id="modelChatForm" class="chat-composer">
+            <input type="text" id="modelChatInput" class="input" placeholder="Prompt Ministral-3 AuditV4 (supports text and attached financial images)..." required />
+            <button type="submit" class="btn btn-primary" id="btnSendModelChat">Run Model</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab 5: 7-Domain Banking Audit Workbench -->
+      <section class="tab-panel" id="tab-taxonomy">
+        <div class="card qa-card">
+          <div class="card-header">
+            <div>
+              <h3>7-Domain Banking Audit &amp; Regulatory Workbench (US, EU &amp; India)</h3>
+              <div class="muted">Covers Credit Risk (IRAC/DSCR/DP), GL/Nostro/Treasury, Basel III/NDTL/ALM, AML/KYC/Sanctions, ICFR/DORA, Statutory (Reg E/BCBS 239/MOC), and Meta-Tasks.</div>
+            </div>
+          </div>
+
+          <div class="compare-controls" style="grid-template-columns: 1fr 1fr 1fr;">
+            <div>
+              <label class="field-label">Preset Scenario (from Taxonomy)</label>
+              <select id="taxPresetSelect" class="input"></select>
+            </div>
+            <div>
+              <label class="field-label">Jurisdiction / Region</label>
+              <select id="taxRegionSelect" class="input">
+                <option value="AUTO">Auto-Detect</option>
+                <option value="US">US (CECL / SOX / Reg E / OFAC)</option>
+                <option value="EU">EU (IFRS 9 / DORA / BCBS 239 / COREP)</option>
+                <option value="IN">India (RBI IRAC / CRR-SLR / LFAR / MOC)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Attach Stored Document (optional)</label>
+              <select id="taxDocSelect" class="input">
+                <option value="">(None — use context box below)</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label">Audit Context / Working Paper / Ledger Excerpt</label>
+            <textarea id="taxContextInput" class="input" rows="4" placeholder="Paste loan ledger, Nostro aging lines, SoD access matrix, Reg E dates, or select a preset above..."></textarea>
+          </div>
+
+          <form id="taxForm" class="chat-composer">
+            <input type="text" id="taxQuestionInput" class="input" placeholder="Ask any US/EU/India banking audit question..." required />
+            <button type="submit" class="btn btn-primary" id="btnRunTax">Run Audit Analysis</button>
+          </form>
+
+          <div id="taxResultBox" class="compare-result">
+            <div class="empty-state">Select a taxonomy preset or enter a custom banking audit scenario above.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js?v=8"></script>
+</body>
+</html>
