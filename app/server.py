@@ -11,6 +11,7 @@ Exposes:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -514,16 +515,41 @@ def create_app(
             "and directly answer every part of the user's question."
         )
 
+        def _detect_pasted_financial_table(text: str) -> bool:
+            if not text or len(text) < 40:
+                return False
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            pipe_lines = [ln for ln in lines if ln.startswith("|") and ln.count("|") >= 2]
+            if len(pipe_lines) >= 3:
+                return True
+            if any(re.match(r"^\|[\s:|\-]+\|?$", ln) for ln in lines) and len(pipe_lines) >= 2:
+                return True
+            low = text.lower()
+            has_stmt_hdr = any(
+                k in low for k in ("opening balance", "closing balance", "total debits", "total credits", "grand total")
+            )
+            money_hits = re.findall(r"(?:₹|\$|€|£)\s*\d[\d,]*(?:\.\d{2})?|\b\d{1,3}(?:,\d{2,3})+\.\d{2}\b", text)
+            return has_stmt_hdr and len(money_hits) >= 2
+
         def _event_gen():
             import time as _time
+            import uuid as _uuid
 
             active_doc_id = document_id.strip() if document_id and document_id.strip() else None
             stage_a_payload: Optional[Dict[str, Any]] = None
             try:
-                if saved_path is not None:
-                    yield _sse("status", {"message": f"Extracting & auditing {saved_path.name}..."})
+                effective_path = saved_path
+                if effective_path is None and active_doc_id is None and _detect_pasted_financial_table(prompt):
+                    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+                    pasted_id = f"PASTED_{_uuid.uuid4().hex[:6].upper()}"
+                    effective_path = UPLOADS_DIR / f"{pasted_id}.md"
+                    effective_path.write_text(prompt, encoding="utf-8")
+                    yield _sse("status", {"message": "Detected pasted financial table — ingesting into SQLite..."})
+
+                if effective_path is not None:
+                    yield _sse("status", {"message": f"Extracting & auditing {effective_path.name}..."})
                     stage_a_payload = pipeline.ingest_and_process(
-                        file_path=saved_path,
+                        file_path=effective_path,
                         document_id=active_doc_id,
                         use_vision_ocr=True,
                     )
@@ -535,16 +561,11 @@ def create_app(
                         stage_a_payload = pipeline.process_existing(document_id=active_doc_id)
 
                 online = use_llm and llama_client.health().get("status") == "online"
-                if not online:
-                    yield _sse("error", {"message": "Ministral 3 14B (llama-server) is offline. Please start llama-server on port 8081."})
-                    return
-
                 messages: List[Dict[str, Any]]
                 stored_payload: Dict[str, Any] = {}
                 result_status: Optional[str] = None
 
                 if active_doc_id:
-                    import uuid as _uuid
                     from querying.zero_trust_qa import (
                         ZeroTrustQAPipeline,
                         execute_query_plan,
@@ -722,6 +743,9 @@ def create_app(
                     return
 
                 # Standalone non-document chat streams directly from Ministral 3 14B
+                if not online:
+                    yield _sse("error", {"message": "Ministral 3 14B (llama-server) is offline. Attach a document for deterministic audit or start llama-server on port 8081."})
+                    return
                 messages = [
                     {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
                     {"role": "user", "content": prompt},

@@ -97,6 +97,34 @@ class DocumentIngestionService(BaseDocumentProcessor):
                     source_filename=path.name,
                 )
                 method = raw_payload["extraction_method"]
+        elif fmt == InputFormat.TEXT:
+            from extraction.docling_adapter import DoclingOCRAdapter
+
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            doc_key = document_id or path.stem.upper()
+            parsed_md = DoclingOCRAdapter._parse_markdown_deterministic(
+                md_text=raw_text,
+                doc_id=doc_key,
+                source_filename=path.name,
+                engine_name="markdown_text",
+            )
+            if isinstance(parsed_md, dict) and parsed_md.get("transactions"):
+                raw_payload = parsed_md
+                method = parsed_md.get("extraction_method", "docling:markdown_text")
+            else:
+                line_records = [
+                    {"page": 1, "text": ln.strip(), "bbox": None, "confidence": 0.95}
+                    for ln in raw_text.splitlines()
+                    if ln.strip()
+                ]
+                raw_payload = PDFExtractor._build_payload_from_lines(
+                    doc_id=doc_key,
+                    full_text=raw_text,
+                    line_records=line_records,
+                    extraction_method="text:deterministic_lines",
+                    source_filename=path.name,
+                )
+                method = raw_payload["extraction_method"]
         else:
             raise ValueError(f"Unsupported document format: '{path.suffix}'")
 

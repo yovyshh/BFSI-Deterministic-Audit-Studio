@@ -185,3 +185,31 @@ def test_live_qa_endpoint_truncation_triggers_deterministic_fallback(tmp_path: P
     _assert_test9_bundle(body_q)
     assert "117500.00" in body_q["grounded_answer"]["answer"]
     assert "15.92%" in body_q["grounded_answer"]["answer"]
+
+
+def test_pasted_markdown_table_auto_ingests_in_chat_stream(tmp_path: Path):
+    app = create_app(db_path=tmp_path / "pasted_stream.db", llama_url="http://127.0.0.1:19999")
+    client = TestClient(app)
+
+    pasted_md = (
+        "Does this statement reconcile?\n\n"
+        "Account Number: XXXX-9901\n"
+        "Currency: INR\n"
+        "Opening Balance: 10000.00\n"
+        "Closing Balance: 15000.00\n\n"
+        "| Date | Description | Reference | Debit | Credit | Balance |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| 2025-01-02 | Deposit A | REF1 | 0.00 | 7000.00 | 17000.00 |\n"
+        "| 2025-01-03 | Payment B | REF2 | 2000.00 | 0.00 | 15000.00 |\n"
+    )
+    resp = client.post(
+        "/api/chat/stream",
+        data={"prompt": pasted_md, "use_llm": "false"},
+    )
+    assert resp.status_code == 200
+    body_text = resp.text
+    assert "PASTED_" in body_text
+    assert "DETERMINISTIC_ONLY" in body_text
+    assert "7000.00" in body_text
+    assert "2000.00" in body_text
+

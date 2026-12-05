@@ -11,6 +11,7 @@ class InputFormat(str, Enum):
     CSV = "csv"
     PDF = "pdf"
     IMAGE = "image"
+    TEXT = "text"
     UNSUPPORTED = "unsupported"
 
 
@@ -18,6 +19,7 @@ class DocumentRouter:
     """Routes incoming files to the appropriate deterministic or OCR extractor."""
 
     IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+    TEXT_EXTS = {".md", ".txt"}
 
     @classmethod
     def route(cls, file_path: Path) -> InputFormat:
@@ -30,4 +32,6 @@ class DocumentRouter:
             return InputFormat.PDF
         if ext in cls.IMAGE_EXTS:
             return InputFormat.IMAGE
+        if ext in cls.TEXT_EXTS:
+            return InputFormat.TEXT
         return InputFormat.UNSUPPORTED

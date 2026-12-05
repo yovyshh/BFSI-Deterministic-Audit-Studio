@@ -2,12 +2,24 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   activeDocId: null,
+  lastVerificationStatus: null,
   attachedFile: null,
   attachedPreviewUrl: null,
   isGenerating: false,
   abortController: null,
   userScrolledUp: false,
 };
+
+function renderModeBanner() {
+  const el = $("modeBanner");
+  if (!el) return;
+  if (state.activeDocId) {
+    const verTxt = state.lastVerificationStatus ? ` • ${state.lastVerificationStatus}` : "";
+    el.innerHTML = `<span class="mode-pill mode-pill-verified">Verified Audit Mode • ${escapeHtml(state.activeDocId)}${escapeHtml(verTxt)}</span>`;
+  } else {
+    el.innerHTML = `<span class="mode-pill mode-pill-general">General Chat Mode (Unverified — Attach a document for Python Decimal verification)</span>`;
+  }
+}
 
 function escapeHtml(text) {
   return String(text ?? "")
@@ -308,7 +320,10 @@ async function sendMessage() {
         turn.thinkEl.style.display = "inline-flex";
         turn.thinkLabel.textContent = data.message || "Thinking...";
       } else if (evName === "meta") {
-        if (data.document_id) state.activeDocId = data.document_id;
+        if (data.document_id) {
+          state.activeDocId = data.document_id;
+          renderModeBanner();
+        }
       } else if (evName === "thinking") {
         reasoningText += data.delta || "";
         turn.thinkEl.style.display = "inline-flex";
@@ -336,14 +351,20 @@ async function sendMessage() {
       } else if (evName === "done") {
         turn.thinkEl.style.display = "none";
         if (data.document_id) state.activeDocId = data.document_id;
+        if (data.verification_status) state.lastVerificationStatus = data.verification_status;
+        renderModeBanner();
         if (data.answer && !rawAnswer) {
           rawAnswer = data.answer;
           turn.bodyEl.innerHTML = renderStreamingMarkdown(rawAnswer);
         }
         const badges = [];
-        if (data.verification_status) badges.push(statusPillHtml(data.verification_status));
+        if (data.document_id) {
+          const vStatus = data.verification_status || "DETERMINISTIC_ONLY";
+          badges.push(`<span class="mode-pill mode-pill-verified">Verified Audit Mode • ${escapeHtml(data.document_id)} • ${escapeHtml(vStatus)}</span>`);
+        } else {
+          badges.push(`<span class="mode-pill mode-pill-general">General Chat Mode (Unverified — Attach a document for Python Decimal verification)</span>`);
+        }
         if (data.result_status) badges.push(statusPillHtml(`AUDIT: ${data.result_status}`));
-        if (data.document_id) badges.push(`<span>Doc: <code>${escapeHtml(data.document_id)}</code></span>`);
         if (data.tokens != null) {
           badges.push(`<span>${data.tokens} tokens · ${data.tok_per_sec} tok/s · ${data.elapsed_s}s</span>`);
         }
@@ -489,4 +510,5 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   updateComposerState();
+  renderModeBanner();
 });
