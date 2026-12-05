@@ -146,6 +146,106 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             seq += 1
 
         if not txns and opening is None and closing is None:
+            # Fallback: parse general Markdown audit schedule tables (e.g. SoD, LCR, BSA/AML) deterministically
+            sched_headers: List[str] = []
+            sched_txns: List[Dict[str, Any]] = []
+            reported_total: Optional[str] = None
+            amt_col_idx: Optional[int] = None
+            id_col_idx: Optional[int] = None
+
+            for raw_line in md_text.splitlines():
+                line = raw_line.strip()
+                if not (line.startswith("|") and line.endswith("|")):
+                    continue
+                cells = [c.strip() for c in line.strip("|").split("|")]
+                if not cells or all(set(c) <= {"-", ":"} for c in cells):
+                    continue
+                if not sched_headers:
+                    sched_headers = cells
+                    lh = [c.lower() for c in cells]
+                    id_col_idx = next(
+                        (idx for idx, h in enumerate(lh) if any(k in h for k in ("id", "sl", "ticket", "#"))),
+                        0,
+                    )
+                    amt_col_idx = next(
+                        (
+                            idx
+                            for idx, h in enumerate(lh)
+                            if any(k in h for k in ("amount", "cap", "value", "exposure", "total", "balance", "usd", "inr", "eur", "loss"))
+                        ),
+                        None,
+                    )
+                    continue
+                if len(cells) != len(sched_headers):
+                    continue
+
+                if amt_col_idx is None:
+                    # Pick the column with numeric currency-like values
+                    for idx in range(len(cells) - 1, -1, -1):
+                        if idx != id_col_idx and _clean_money_str(cells[idx], default_zero=False) is not None:
+                            amt_col_idx = idx
+                            break
+
+                sl_val = cells[id_col_idx] if id_col_idx is not None else str(len(sched_txns) + 1)
+                raw_amt = cells[amt_col_idx] if amt_col_idx is not None else None
+                clean_amt = _clean_money_str(raw_amt, default_zero=False)
+                is_blank = clean_amt is None
+
+                desc_parts: List[str] = []
+                for idx, (hdr, val) in enumerate(zip(sched_headers, cells)):
+                    if idx in {id_col_idx, amt_col_idx} or not val:
+                        continue
+                    desc_parts.append(f"{hdr}: {val}" if desc_parts else val)
+                desc_str = " | ".join(desc_parts) or sl_val
+                row_text_l = " ".join(cells).lower()
+                is_sub = "grand total" in row_text_l or row_text_l.strip().startswith("total")
+                if is_sub and clean_amt is not None and reported_total is None:
+                    reported_total = clean_amt
+
+                seq_n = len(sched_txns) + 1
+                sched_txns.append(
+                    {
+                        "transaction_id": f"SCH_{seq_n:04d}",
+                        "row_uid": f"SCH_{seq_n:04d}",
+                        "document_id": doc_id,
+                        "sl_no": sl_val,
+                        "section": "SCHEDULE",
+                        "date": "2024-12-31",
+                        "description": desc_str,
+                        "reference": f"SCH-{sl_val}",
+                        "debit": clean_amt if clean_amt is not None else "0.00",
+                        "credit": "0.00",
+                        "amount": clean_amt,
+                        "is_blank_amount": is_blank,
+                        "is_subtotal_row": is_sub,
+                        "running_balance": None,
+                        "currency": currency,
+                        "source_page": 1,
+                        "source_bbox": None,
+                        "raw_extracted_text": line,
+                        "extraction_method": f"docling:{engine_name}",
+                        "extraction_confidence": 0.94,
+                        "raw_fields": {
+                            "side": "SCHEDULE",
+                            "sl_no": sl_val,
+                            "raw_amount_text": raw_amt,
+                            "is_blank_null": is_blank,
+                        },
+                    }
+                )
+
+            if sched_txns:
+                return {
+                    "document_id": doc_id,
+                    "statement_id": doc_id,
+                    "document_type": "invoice_or_ledger",
+                    "account_reference": account_ref,
+                    "currency": currency,
+                    "reported_total_debits": reported_total,
+                    "extraction_method": f"docling:{engine_name}",
+                    "source_filename": source_filename,
+                    "transactions": sched_txns,
+                }
             return None
 
         return {
@@ -182,6 +282,24 @@ class DoclingOCRAdapter(BaseOCRAdapter):
 
         if not md_text.strip():
             return None
+
+        # Use deterministic Markdown table parser directly for non-bank general audit schedules
+        # so every cell value (e.g. Compliant / Exception / Review Date) is preserved verbatim.
+        md_low = md_text.lower()
+        is_bank_or_ie = (
+            ("debit" in md_low and "credit" in md_low)
+            or ("opening balance" in md_low)
+            or ("income" in md_low and "expenditure" in md_low)
+        )
+        if not is_bank_or_ie:
+            det_sched = self._parse_markdown_deterministic(
+                md_text=md_text,
+                doc_id=doc_id,
+                source_filename=path.name,
+                engine_name="deterministic_table",
+            )
+            if det_sched and det_sched.get("transactions"):
+                return det_sched
 
         if self.llama_client is not None and self.llama_client.health().get("status") == "online":
             try:
