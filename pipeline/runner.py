@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -318,6 +319,40 @@ class BFSIAuditPipeline:
         "audit program", "sampling plan", "5c",
     )
 
+    def run_zero_trust_qa(
+        self,
+        document_id: str,
+        question: str,
+        use_llm: bool = True,
+        max_tokens: int = 2048,
+    ) -> Dict[str, Any]:
+        """Execute the 4-stage Zero-Trust Q&A pipeline for any stored document."""
+        from querying.zero_trust_qa import ZeroTrustQAPipeline
+
+        llm_fn = None
+        if use_llm and self.llama_client.health().get("status") == "online":
+            tok_budget = max(int(max_tokens or 2048), 2048)
+
+            def _zt_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                res = self.llama_client.chat(
+                    messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                    temperature=0.0,
+                    max_tokens=tok_budget,
+                    response_format=schema,
+                )
+                return {"content": res.content, "finish_reason": res.finish_reason}
+
+            llm_fn = _zt_llm
+
+        zt = ZeroTrustQAPipeline(db=self.db, llm_callable=llm_fn)
+        zt_res = zt.ask(document_id=document_id, question=question)
+        audit_run = self.audit_repo.get_current_audit_run(document_id) or {}
+        return {
+            "zt_res": zt_res,
+            "audit_run": audit_run,
+            "mode": "ministral3_14b_live" if llm_fn else "deterministic_only",
+        }
+
     def chat_turn(
         self,
         prompt: str,
@@ -362,8 +397,73 @@ class BFSIAuditPipeline:
                 )
                 timings["audit_ms"] = int((time.perf_counter() - t_proc) * 1000)
 
+        if active_doc_id:
+            if comparison_document_id:
+                t_q = time.perf_counter()
+                q_res = self.query_document(
+                    document_id=active_doc_id,
+                    question=prompt,
+                    comparison_document_id=comparison_document_id,
+                    use_llm=use_llm,
+                )
+                timings["query_and_llm_ms"] = int((time.perf_counter() - t_q) * 1000)
+                timings["total_ms"] = int((time.perf_counter() - t_total) * 1000)
+                ga = q_res["grounded_answer"]
+                return {
+                    "route": f"Stored SQLite Engine ({ga.get('query_category')})",
+                    "document_id": active_doc_id,
+                    "answer": ga["answer"],
+                    "result_status": ga["result_status"],
+                    "answer_status": ga["answer_status"],
+                    "mode": q_res["mode"],
+                    "intent_source": q_res.get("intent_source", "deterministic_rules"),
+                    "reasoning": q_res.get("reasoning"),
+                    "stored_data": ga,
+                    "stage_a": stage_a_payload,
+                    "timings": timings,
+                }
+
+            t_q = time.perf_counter()
+            out = self.run_zero_trust_qa(
+                document_id=active_doc_id,
+                question=prompt,
+                use_llm=use_llm,
+                max_tokens=2048,
+            )
+            zt_res = out["zt_res"]
+            audit_run = out["audit_run"]
+            bundle = zt_res["execution_bundle"]
+            timings["query_and_llm_ms"] = int((time.perf_counter() - t_q) * 1000)
+            timings["total_ms"] = int((time.perf_counter() - t_total) * 1000)
+            stored_payload = {
+                "verification_status": zt_res["verifier_status"],
+                "query_plan": zt_res["planner"],
+                "verified_execution_bundle": bundle,
+                "matched_line_items": bundle.get("evidence_rows", []),
+            }
+            return {
+                "route": f"Zero-Trust 4-Stage Engine ({zt_res['verifier_status']})",
+                "document_id": active_doc_id,
+                "answer": zt_res["answer"],
+                "result_status": audit_run.get("overall_audit_status", "FAIL"),
+                "answer_status": "NOT_IN_EVIDENCE" if zt_res["verifier_status"] == "NOT_IN_EVIDENCE" else "ANSWERED",
+                "mode": out["mode"],
+                "intent_source": "zero_trust_4stage",
+                "verification_status": zt_res["verifier_status"],
+                "verifier_status": zt_res["verifier_status"],
+                "verifier_errors": zt_res["verifier_errors"],
+                "qa_id": zt_res["qa_id"],
+                "query_plan": zt_res["planner"],
+                "verified_execution_bundle": bundle,
+                "matched_line_items": bundle.get("evidence_rows", []),
+                "reasoning": None,
+                "stored_data": stored_payload,
+                "stage_a": stage_a_payload,
+                "timings": timings,
+            }
+
         pl = prompt.lower()
-        is_taxonomy = any(k in pl for k in self._TAXONOMY_KEYWORDS)
+        is_taxonomy = any(re.search(r"\b" + re.escape(k) + r"\b", pl) for k in self._TAXONOMY_KEYWORDS)
 
         if is_taxonomy:
             from domain_audit.taxonomy_router import BankingAuditTaxonomyEngine
@@ -373,7 +473,7 @@ class BFSIAuditPipeline:
             tax_res = tax_engine.analyze(
                 question=prompt,
                 context_text="",
-                document_id=active_doc_id,
+                document_id=None,
                 use_llm=use_llm,
             )
             timings["query_and_llm_ms"] = int((time.perf_counter() - t_q) * 1000)
@@ -381,7 +481,7 @@ class BFSIAuditPipeline:
             det = tax_res.get("deterministic_calculation") or {}
             return {
                 "route": f"7-Domain Taxonomy ({tax_res['sub_domain']['name']})",
-                "document_id": active_doc_id,
+                "document_id": None,
                 "answer": tax_res["answer"],
                 "result_status": det.get("status", "COMPUTED" if det else "INFO"),
                 "answer_status": "ANSWERED",
@@ -389,70 +489,6 @@ class BFSIAuditPipeline:
                 "intent_source": tax_res["routing_mode"],
                 "reasoning": tax_res.get("reasoning"),
                 "stored_data": det or tax_res.get("sub_domain"),
-                "stage_a": stage_a_payload,
-                "timings": timings,
-            }
-
-        if active_doc_id:
-            stored_doc = self.doc_repo.get_document(active_doc_id)
-            if stored_doc is not None and stored_doc.document_profile.value != "BANK_STATEMENT":
-                from querying.zero_trust_qa import ZeroTrustQAPipeline
-
-                t_q = time.perf_counter()
-                llm_fn = None
-                if use_llm and self.llama_client.health().get("status") == "online":
-                    def _zt_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> str:
-                        res = self.llama_client.chat(
-                            messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-                            temperature=0.0,
-                            max_tokens=1536,
-                            response_format=schema,
-                        )
-                        return res.content
-                    llm_fn = _zt_llm
-
-                zt = ZeroTrustQAPipeline(db=self.db, llm_callable=llm_fn)
-                zt_res = zt.ask(document_id=active_doc_id, question=prompt)
-                audit_run = self.audit_repo.get_current_audit_run(active_doc_id) or {}
-                timings["query_and_llm_ms"] = int((time.perf_counter() - t_q) * 1000)
-                timings["total_ms"] = int((time.perf_counter() - t_total) * 1000)
-                return {
-                    "route": f"Zero-Trust 4-Stage Engine ({zt_res['verifier_status']})",
-                    "document_id": active_doc_id,
-                    "answer": zt_res["answer"],
-                    "result_status": audit_run.get("overall_audit_status", "FAIL"),
-                    "answer_status": "NOT_IN_EVIDENCE" if zt_res["verifier_status"] == "NOT_IN_EVIDENCE" else "ANSWERED",
-                    "mode": "ministral3_14b_live" if llm_fn else "deterministic_only",
-                    "intent_source": "zero_trust_4stage",
-                    "verifier_status": zt_res["verifier_status"],
-                    "verifier_errors": zt_res["verifier_errors"],
-                    "qa_id": zt_res["qa_id"],
-                    "reasoning": None,
-                    "stored_data": zt_res["execution_bundle"],
-                    "stage_a": stage_a_payload,
-                    "timings": timings,
-                }
-
-            t_q = time.perf_counter()
-            q_res = self.query_document(
-                document_id=active_doc_id,
-                question=prompt,
-                comparison_document_id=comparison_document_id,
-                use_llm=use_llm,
-            )
-            timings["query_and_llm_ms"] = int((time.perf_counter() - t_q) * 1000)
-            timings["total_ms"] = int((time.perf_counter() - t_total) * 1000)
-            ga = q_res["grounded_answer"]
-            return {
-                "route": f"Stored SQLite Engine ({ga.get('query_category')})",
-                "document_id": active_doc_id,
-                "answer": ga["answer"],
-                "result_status": ga["result_status"],
-                "answer_status": ga["answer_status"],
-                "mode": q_res["mode"],
-                "intent_source": q_res.get("intent_source", "deterministic_rules"),
-                "reasoning": q_res.get("reasoning"),
-                "stored_data": ga,
                 "stage_a": stage_a_payload,
                 "timings": timings,
             }

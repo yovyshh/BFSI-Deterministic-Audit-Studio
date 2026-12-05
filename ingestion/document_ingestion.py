@@ -122,6 +122,21 @@ class DocumentIngestionService(BaseDocumentProcessor):
             extraction_method=extraction_method,
             source_filename=source_filename,
         )
+        # Promote printed "Grand Total" / "Total" subtotal rows to reported_total_* if missing
+        for t in doc.transactions:
+            if not t.is_subtotal_row:
+                continue
+            dl = (t.description or "").strip().lower()
+            if not ("grand total" in dl or dl in {"total", "total expenditure", "total income", "printed total"}):
+                continue
+            val = t.amount if t.amount is not None else (t.debit if t.debit and t.debit > 0 else t.credit)
+            if val is None or val <= 0:
+                continue
+            sec = (t.section or "").upper()
+            if sec in {"EXPENDITURE", "DEBIT", "PAYMENT"} and doc.reported_total_debits is None:
+                doc.reported_total_debits = val
+            elif sec in {"INCOME", "CREDIT", "RECEIPT"} and doc.reported_total_credits is None:
+                doc.reported_total_credits = val
 
         # Evaluate extraction & data quality without mutating any values
         val_bundle = FinancialValidator.run_all_validations(doc, min_confidence=self.min_confidence)

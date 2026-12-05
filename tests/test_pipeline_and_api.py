@@ -68,7 +68,7 @@ def test_fastapi_endpoints(tmp_path: Path):
 
     r_home = client.get("/")
     assert r_home.status_code == 200
-    assert "BFSI Deterministic Audit Studio" in r_home.text
+    assert "BFSI Audit Studio" in r_home.text
 
     r_status = client.get("/api/status")
     assert r_status.status_code == 200

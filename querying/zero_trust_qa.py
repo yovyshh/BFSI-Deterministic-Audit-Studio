@@ -14,7 +14,7 @@ import json
 import re
 import uuid
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,8 @@ ALLOWED_SUMMARY_KEYS: Set[str] = {
     "reported_closing_balance",
     "calculated_closing_balance",
     "closing_balance_variance",
+    "reported_total_credits",
+    "reported_total_debits",
     "total_credits",
     "total_debits",
     "net_movement",
@@ -101,6 +103,15 @@ class VerifiedExecutionBundle(BaseModel):
 _ROW_REF_RE = re.compile(r"\b(income|expenditure|receipt|payment)\s*(?:item\s*)?#?\s*(\d+)\b", flags=re.IGNORECASE)
 
 
+def _parse_opt_decimal(val: Any) -> Optional[Decimal]:
+    if val is None or val == "":
+        return None
+    cleaned = re.sub(r"[₹$€£,\s]", "", str(val))
+    if not cleaned:
+        return None
+    return Decimal(cleaned)
+
+
 def validate_query_plan(
     plan: ZeroTrustQueryPlan,
     doc: FinancialDocument,
@@ -139,13 +150,22 @@ def validate_query_plan(
                 errors.append(f"Step '{step.step_id}': row_uid '{uid}' is a subtotal row.")
         elif step.op == "select_rows":
             req_uids = args.get("row_uids") or []
+            allow_subtotals = bool(args.get("include_subtotals", False))
             for uid in req_uids:
                 if uid not in valid_uids:
                     errors.append(f"Step '{step.step_id}': unknown row_uid '{uid}'.")
-                if uid in subtotal_uids:
+                if uid in subtotal_uids and not allow_subtotals:
                     errors.append(f"Step '{step.step_id}': subtotal row '{uid}' cannot be selected.")
             if req_uids and not [u for u in req_uids if u in valid_uids]:
                 errors.append(f"Step '{step.step_id}': explicit row_uids matched 0 rows.")
+            if bool(args.get("only_blanks", False)) and bool(args.get("only_explicit_zeros", False)):
+                errors.append(f"Step '{step.step_id}': only_blanks and only_explicit_zeros cannot both be true.")
+            for b_key in ("min_amount", "max_amount", "strict_gt", "strict_lt"):
+                if args.get(b_key) is not None:
+                    try:
+                        _parse_opt_decimal(args.get(b_key))
+                    except (InvalidOperation, ValueError):
+                        errors.append(f"Step '{step.step_id}': invalid Decimal for '{b_key}': {args.get(b_key)!r}.")
         elif step.op == "get_summary_metric":
             key = str(args.get("metric_key") or "")
             if key not in ALLOWED_SUMMARY_KEYS:
@@ -224,6 +244,12 @@ def execute_query_plan(
             has_acct_code = args.get("has_account_code")
             include_blanks = bool(args.get("include_blanks", False))
             include_subtotals = bool(args.get("include_subtotals", False))
+            only_blanks = bool(args.get("only_blanks", False))
+            only_explicit_zeros = bool(args.get("only_explicit_zeros", False))
+            min_amt = _parse_opt_decimal(args.get("min_amount"))
+            max_amt = _parse_opt_decimal(args.get("max_amount"))
+            strict_gt = _parse_opt_decimal(args.get("strict_gt"))
+            strict_lt = _parse_opt_decimal(args.get("strict_lt"))
 
             matched = []
             for t in doc.transactions:
@@ -253,8 +279,25 @@ def execute_query_plan(
                     continue
                 if kw and kw not in (t.description or "").lower():
                     continue
-                if not include_blanks and t.is_blank_amount:
-                    continue
+                amt = _row_numeric_amount(t)
+                is_blank = bool(t.is_blank_amount or amt is None)
+                if only_blanks:
+                    if not is_blank:
+                        continue
+                elif only_explicit_zeros:
+                    if is_blank or amt != Decimal("0"):
+                        continue
+                else:
+                    if not include_blanks and is_blank:
+                        continue
+                    if min_amt is not None and (amt is None or amt < min_amt):
+                        continue
+                    if max_amt is not None and (amt is None or amt > max_amt):
+                        continue
+                    if strict_gt is not None and (amt is None or amt <= strict_gt):
+                        continue
+                    if strict_lt is not None and (amt is None or amt >= strict_lt):
+                        continue
                 matched.append(t)
                 _add_ev(t)
 
@@ -321,6 +364,10 @@ def execute_query_plan(
         elif op == "get_summary_metric":
             key = args["metric_key"]
             raw_v = summary.get(key)
+            if raw_v is None and key == "reported_total_credits" and doc.reported_total_credits is not None:
+                raw_v = format_money(doc.reported_total_credits, doc.currency)
+            elif raw_v is None and key == "reported_total_debits" and doc.reported_total_debits is not None:
+                raw_v = format_money(doc.reported_total_debits, doc.currency)
             val = Decimal(str(raw_v)) if raw_v is not None else Decimal("0.00")
             step_values[step.step_id] = val
             step_uids[step.step_id] = []
@@ -444,6 +491,10 @@ def resolve_placeholders(
     for k, v in summary.items():
         if v is not None:
             token_map[f"SUMMARY.{k}"] = str(v)
+    if "SUMMARY.reported_total_credits" not in token_map and doc.reported_total_credits is not None:
+        token_map["SUMMARY.reported_total_credits"] = format_money(doc.reported_total_credits, doc.currency) or ""
+    if "SUMMARY.reported_total_debits" not in token_map and doc.reported_total_debits is not None:
+        token_map["SUMMARY.reported_total_debits"] = format_money(doc.reported_total_debits, doc.currency) or ""
 
     unresolved: List[str] = []
 
@@ -475,15 +526,29 @@ def verify_generated_prose(
     summary: Dict[str, Any],
     audit_run: Optional[Dict[str, Any]] = None,
     findings: Optional[List[Dict[str, Any]]] = None,
+    finish_reason: Optional[str] = None,
+    question: str = "",
 ) -> List[str]:
     """
     Stage 4 Post-Generation Verification Gate:
       1. No unresolved {{...}} placeholders
-      2. Strict Numeric Grounding Check
+      2. Truncation check (finish_reason == 'length', unclosed table/sentence)
       3. Programmatic Equation Verifier (Decimal, tolerance 0.01)
-      4. Verdict Consistency Check
+      4. Strict Numeric Grounding Check
+      5. Verdict Consistency Check
     """
     errors: List[str] = []
+
+    if finish_reason == "length":
+        errors.append("TRUNCATED_RESPONSE: LLM output reached max_tokens (finish_reason='length').")
+
+    stripped_prose = (prose or "").rstrip()
+    if stripped_prose:
+        last_line = stripped_prose.splitlines()[-1].strip()
+        if ("|---" in stripped_prose or "| ---" in stripped_prose) and last_line.startswith("|") and not last_line.endswith("|"):
+            errors.append("TRUNCATED_RESPONSE: Unclosed Markdown table row at end of output.")
+        elif re.search(r"(?:e\.g\.|i\.e\.|[,:\(\[])$", stripped_prose):
+            errors.append("TRUNCATED_RESPONSE: Output ends mid-sentence.")
 
     # 1. Unresolved placeholders
     leftover = _PLACEHOLDER_RE.findall(prose)
@@ -565,6 +630,13 @@ def verify_generated_prose(
                 if nv is not None:
                     allowed_nums.add(abs(nv))
 
+    for m in _NUMBER_IN_PROSE_RE.finditer(question or ""):
+        nv = _norm_num_str(m.group(0).strip())
+        if nv is not None and nv == int(nv) and Decimal("1900") <= nv <= Decimal("2100"):
+            allowed_nums.add(nv)
+        elif nv is not None and len(m.group(0).strip()) <= 4 and "$" not in m.group(0) and "₹" not in m.group(0) and "%" not in m.group(0):
+            allowed_nums.add(nv)
+
     for match in _NUMBER_IN_PROSE_RE.finditer(prose):
         tok = match.group(0).strip()
         nv = _norm_num_str(tok)
@@ -572,6 +644,10 @@ def verify_generated_prose(
             continue
         # Allow small integer step/list numbers <= 20
         if nv == int(nv) and Decimal("1") <= nv <= Decimal("20") and "." not in tok and "%" not in tok:
+            continue
+        # Allow regulatory section/part/year numbers (e.g. 12 CFR Part 225.8, FY 2024, 30 days)
+        ctx_before = prose[max(0, match.start() - 25) : match.start()].lower()
+        if re.search(r"(?:cfr|part|section|sec\.|rule|§|fy|calendar)\s*$", ctx_before) or re.search(r"225\.\d+", tok):
             continue
         if abs(nv) not in allowed_nums and nv not in allowed_nums:
             # Also check 2-decimal quantized match
@@ -631,7 +707,7 @@ class ZeroTrustQAPipeline:
     def __init__(
         self,
         db: DatabaseManager,
-        llm_callable: Optional[Callable[[str, str, Optional[Dict[str, Any]]], str]] = None,
+        llm_callable: Optional[Callable[[str, str, Optional[Dict[str, Any]]], Any]] = None,
         model_name: str = "Ministral-3-14B-Reasoning-2512-Q4_K_M",
     ) -> None:
         self.db = db
@@ -640,6 +716,14 @@ class ZeroTrustQAPipeline:
         self.audit_repo = AuditRepository(db)
         self.llm_callable = llm_callable
         self.model_name = model_name
+
+    @staticmethod
+    def _unpack_llm_response(resp: Any) -> Tuple[str, Optional[str]]:
+        if isinstance(resp, dict):
+            return str(resp.get("content") or ""), resp.get("finish_reason")
+        if hasattr(resp, "content"):
+            return str(getattr(resp, "content") or ""), getattr(resp, "finish_reason", None)
+        return str(resp or ""), None
 
     @staticmethod
     def _build_line_catalog(doc: FinancialDocument) -> List[Dict[str, Any]]:
@@ -682,14 +766,17 @@ class ZeroTrustQAPipeline:
                 false_premise_notes=["BAL-002 status is PASS, not FAIL."],
                 steps=[],
             )
-        return ZeroTrustQueryPlan(
-            feasibility="ANSWERABLE",
-            steps=[
-                PlanStep(step_id="s1", op="get_summary_metric", args={"metric_key": "total_credits"}),
-                PlanStep(step_id="s2", op="get_summary_metric", args={"metric_key": "total_debits"}),
-                PlanStep(step_id="s3", op="get_summary_metric", args={"metric_key": "calculated_net_movement"}),
-            ],
-        )
+        steps = [
+            PlanStep(step_id="s1", op="get_summary_metric", args={"metric_key": "total_credits"}),
+            PlanStep(step_id="s2", op="get_summary_metric", args={"metric_key": "total_debits"}),
+            PlanStep(step_id="s3", op="get_summary_metric", args={"metric_key": "calculated_net_movement"}),
+        ]
+        if doc.document_profile == DocumentProfile.BANK_STATEMENT and "reconcil" in ql:
+            steps.extend([
+                PlanStep(step_id="s4", op="get_summary_metric", args={"metric_key": "calculated_closing_balance"}),
+                PlanStep(step_id="s5", op="get_summary_metric", args={"metric_key": "closing_balance_variance"}),
+            ])
+        return ZeroTrustQueryPlan(feasibility="ANSWERABLE", steps=steps)
 
     def _plan_with_llm(
         self,
@@ -703,7 +790,18 @@ class ZeroTrustQAPipeline:
             return None
         sys_p = (
             "You are a zero-trust BFSI Query Planner. Output ONLY valid JSON matching ZeroTrustQueryPlan. "
-            "Use ONLY row_uids from LINE_ITEM_CATALOG and metric_keys from ALLOWED_SUMMARY_KEYS. "
+            "Use ONLY row_uids from LINE_ITEMS and metric_keys from SUMMARY_KEYS. "
+            "Set feasibility='ANSWERABLE' whenever the relevant rows/totals exist in LINE_ITEMS or FINANCIAL_SUMMARY "
+            "(a footing discrepancy between calculated sum and printed total is an audit finding, NOT FALSE_PREMISE). "
+            "For select_rows, supported args are: section, sl_no_list, sl_no_range, row_uids, exclude_row_uids, "
+            "keyword_contains, account_code_prefix, has_account_code, include_blanks, include_subtotals, "
+            "min_amount, max_amount, strict_gt, strict_lt, only_blanks, only_explicit_zeros. "
+            "NEVER stop at select_rows alone—always chain sum_rows/count_rows/subtract/add/ratio_pct/get_summary_metric. "
+            "Example steps: "
+            "[{\"step_id\":\"s1\",\"op\":\"select_rows\",\"args\":{\"section\":\"EXPENDITURE\",\"include_subtotals\":false}},"
+            "{\"step_id\":\"s2\",\"op\":\"sum_rows\",\"args\":{\"step_ref\":\"s1\"}},"
+            "{\"step_id\":\"s3\",\"op\":\"get_summary_metric\",\"args\":{\"metric_key\":\"reported_total_debits\"}},"
+            "{\"step_id\":\"s4\",\"op\":\"subtract\",\"args\":{\"left_ref\":\"s3\",\"right_ref\":\"s2\"}}]. "
             "NEVER compute numbers yourself."
         )
         compact_findings = [
@@ -730,7 +828,7 @@ class ZeroTrustQAPipeline:
         )
         if repair_error:
             user_p += f"\nPREVIOUS_PLAN_ERROR (FIX THIS): {repair_error}\n"
-        raw = self.llm_callable(sys_p, user_p, self._PLANNER_SCHEMA)
+        raw, _ = self._unpack_llm_response(self.llm_callable(sys_p, user_p, self._PLANNER_SCHEMA))
         if not raw:
             return None
         start, end = raw.find("{"), raw.rfind("}")
@@ -844,8 +942,10 @@ class ZeroTrustQAPipeline:
             }
 
         synth_sys = (
-            "Write a concise audit answer using ONLY {{M1}}, {{ROW_<uid>}}, or {{SUMMARY.<key>}} placeholders "
-            "for EVERY number, percentage, and count. NEVER write raw calculated numbers."
+            "Write a concise, complete audit answer using ONLY {{M1}}, {{ROW_<uid>}}, or {{SUMMARY.<key>}} placeholders "
+            "for EVERY number, percentage, and count. NEVER write raw calculated numbers. "
+            "Do NOT output bloated 5-column Criteria/Condition/Cause/Effect/Recommendation tables; "
+            "use compact bullet points or a concise summary table and finish every sentence."
         )
         synth_usr = (
             f"QUESTION: {question}\n"
@@ -864,10 +964,17 @@ class ZeroTrustQAPipeline:
             prompt_txt = synth_usr if attempt == 0 else (
                 f"{synth_usr}\nPREVIOUS_VERIFICATION_ERRORS (FIX IMMEDIATELY): {ver_errors}"
             )
-            raw_prose = self.llm_callable(synth_sys, prompt_txt, None) or ""
+            raw_prose, finish_reason = self._unpack_llm_response(self.llm_callable(synth_sys, prompt_txt, None))
             resolved_prose, res_errs = resolve_placeholders(raw_prose, bundle, doc, summary)
             ver_errors = res_errs + verify_generated_prose(
-                resolved_prose, bundle, doc, summary, audit_run=audit_run, findings=findings
+                resolved_prose,
+                bundle,
+                doc,
+                summary,
+                audit_run=audit_run,
+                findings=findings,
+                finish_reason=finish_reason,
+                question=question,
             )
             if not ver_errors and resolved_prose.strip():
                 final_prose = resolved_prose.strip()
@@ -896,4 +1003,195 @@ class ZeroTrustQAPipeline:
             "execution_bundle": bundle.model_dump(mode="json"),
             "planner": plan.model_dump(mode="json"),
         }
+
+    def stream_ask(
+        self,
+        document_id: str,
+        question: str,
+        stream_callable: Optional[Callable[[str, str], Iterator[Dict[str, Any]]]] = None,
+    ):
+        """
+        Yield SSE-ready events for Stages 1-4 of ZeroTrustQAPipeline:
+          - {"event": "status", "data": {"message": ...}}
+          - {"event": "thinking", "data": {"delta": ...}}
+          - {"event": "delta", "data": {"delta": ...}}
+          - {"event": "replace", "data": {"answer": ...}}
+          - {"event": "done", "data": {...}}
+        """
+        qa_id = f"QA-{uuid.uuid4().hex[:10]}"
+        doc = self.doc_repo.get_document(document_id)
+        if doc is None:
+            raise KeyError(f"Document '{document_id}' not found.")
+        summary = self.fin_repo.get_current_summary(document_id) or {}
+        audit_run = self.audit_repo.get_current_audit_run(document_id) or {}
+        findings = self.audit_repo.get_current_findings(document_id)
+        run_id = audit_run.get("audit_run_id")
+
+        yield {"event": "status", "data": {"message": "Planning deterministic query..."}}
+        plan: Optional[ZeroTrustQueryPlan] = None
+        try:
+            plan = self._plan_with_llm(question, doc, summary, findings)
+        except Exception:
+            plan = None
+        if plan is None:
+            plan = self._fallback_plan(question, doc, findings)
+
+        val_errors = validate_query_plan(plan, doc, summary, question=question)
+        if val_errors and self.llm_callable is not None:
+            try:
+                repaired = self._plan_with_llm(question, doc, summary, findings, repair_error="; ".join(val_errors))
+                if repaired is not None:
+                    plan = repaired
+                    val_errors = validate_query_plan(plan, doc, summary, question=question)
+            except Exception as exc:
+                val_errors.append(str(exc))
+
+        if val_errors:
+            bundle = VerifiedExecutionBundle(
+                document_id=doc.document_id,
+                document_profile=doc.document_profile.value,
+                feasibility="NOT_IN_EVIDENCE" if plan.feasibility == "NOT_IN_EVIDENCE" else "ANSWERABLE",
+                missing_evidence=val_errors,
+            )
+            answer_text = build_deterministic_fallback_report(bundle, findings)
+            self.audit_repo.log_qa_audit(
+                qa_id=qa_id, run_id=run_id, document_id=document_id, question=question,
+                planner_json=plan.model_dump(mode="json"),
+                execution_bundle_json=bundle.model_dump(mode="json"),
+                verifier_status="FALLBACK_DETERMINISTIC_ONLY",
+                verifier_errors=["PLAN_VALIDATION_FAILED", *val_errors],
+                model_name=self.model_name,
+            )
+            yield {"event": "delta", "data": {"delta": answer_text}}
+            yield {"event": "done", "data": {
+                "qa_id": qa_id, "document_id": document_id,
+                "verification_status": "FALLBACK_DETERMINISTIC_ONLY",
+                "verifier_errors": ["PLAN_VALIDATION_FAILED", *val_errors],
+                "result_status": audit_run.get("overall_audit_status", "FAIL"),
+                "answer": answer_text,
+                "stored_data": {
+                    "verification_status": "FALLBACK_DETERMINISTIC_ONLY",
+                    "query_plan": plan.model_dump(mode="json"),
+                    "verified_execution_bundle": bundle.model_dump(mode="json"),
+                    "matched_line_items": [],
+                },
+            }}
+            return
+
+        bundle = execute_query_plan(plan, doc, summary)
+        if bundle.feasibility == "NOT_IN_EVIDENCE" or stream_callable is None:
+            v_stat = "NOT_IN_EVIDENCE" if bundle.feasibility == "NOT_IN_EVIDENCE" else "FALLBACK_DETERMINISTIC_ONLY"
+            answer_text = build_deterministic_fallback_report(bundle, findings)
+            self.audit_repo.log_qa_audit(
+                qa_id=qa_id, run_id=run_id, document_id=document_id, question=question,
+                planner_json=plan.model_dump(mode="json"),
+                execution_bundle_json=bundle.model_dump(mode="json"),
+                verifier_status=v_stat, verifier_errors=[],
+                model_name=self.model_name if stream_callable else "deterministic_only",
+            )
+            yield {"event": "delta", "data": {"delta": answer_text}}
+            yield {"event": "done", "data": {
+                "qa_id": qa_id, "document_id": document_id,
+                "verification_status": v_stat, "verifier_errors": [],
+                "result_status": audit_run.get("overall_audit_status", "FAIL"),
+                "answer": answer_text,
+                "stored_data": {
+                    "verification_status": v_stat,
+                    "query_plan": plan.model_dump(mode="json"),
+                    "verified_execution_bundle": bundle.model_dump(mode="json"),
+                    "matched_line_items": bundle.evidence_rows,
+                },
+            }}
+            return
+
+        synth_sys = (
+            "Write a clean, well-structured audit answer with Markdown headings, a summary table if helpful, "
+            "and concise findings using ONLY {{M1}}, {{ROW_<uid>}}, or {{SUMMARY.<key>}} placeholders "
+            "for EVERY number, percentage, and count. NEVER write raw calculated numbers. Finish every sentence."
+        )
+        synth_usr = (
+            f"QUESTION: {question}\n"
+            f"FEASIBILITY: {bundle.feasibility}\n"
+            f"FALSE_PREMISE_NOTES: {bundle.false_premise_notes}\n"
+            f"AVAILABLE_METRICS: {json.dumps([m.model_dump() for m in bundle.metrics])}\n"
+            f"EVIDENCE_ROWS: {json.dumps(bundle.evidence_rows)}\n"
+            f"AUDIT_STATUS: {audit_run.get('overall_audit_status')}\n"
+        )
+
+        yield {"event": "status", "data": {"message": "Streaming verified explanation..."}}
+        raw_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        ph_buf = ""
+        finish_reason: Optional[str] = None
+
+        for chunk in stream_callable(synth_sys, synth_usr):
+            ctype = chunk.get("type")
+            if ctype == "reasoning":
+                d = chunk.get("delta") or ""
+                if d:
+                    reasoning_parts.append(d)
+                    yield {"event": "thinking", "data": {"delta": d}}
+            elif ctype == "content":
+                d = chunk.get("delta") or ""
+                if not d:
+                    continue
+                raw_parts.append(d)
+                buf = ph_buf + d
+                ph_buf = ""
+                # Hold back incomplete {{...}} placeholder across token boundaries
+                open_idx = buf.rfind("{{")
+                close_idx = buf.rfind("}}")
+                if open_idx != -1 and open_idx > close_idx:
+                    emit_part, ph_buf = buf[:open_idx], buf[open_idx:]
+                elif buf.endswith("{"):
+                    emit_part, ph_buf = buf[:-1], "{"
+                else:
+                    emit_part = buf
+                if emit_part:
+                    resolved_part, _ = resolve_placeholders(emit_part, bundle, doc, summary)
+                    yield {"event": "delta", "data": {"delta": resolved_part}}
+            elif ctype == "done":
+                finish_reason = chunk.get("finish_reason")
+
+        if ph_buf:
+            resolved_tail, _ = resolve_placeholders(ph_buf, bundle, doc, summary)
+            yield {"event": "delta", "data": {"delta": resolved_tail}}
+
+        full_raw = "".join(raw_parts)
+        resolved_full, res_errs = resolve_placeholders(full_raw, bundle, doc, summary)
+        ver_errors = res_errs + verify_generated_prose(
+            resolved_full, bundle, doc, summary,
+            audit_run=audit_run, findings=findings,
+            finish_reason=finish_reason, question=question,
+        )
+        if not ver_errors and resolved_full.strip():
+            ver_status = "VERIFIED_PASS"
+            final_prose = resolved_full.strip()
+        else:
+            ver_status = "FALLBACK_DETERMINISTIC_ONLY"
+            final_prose = build_deterministic_fallback_report(bundle, findings)
+            yield {"event": "replace", "data": {"answer": final_prose}}
+
+        self.audit_repo.log_qa_audit(
+            qa_id=qa_id, run_id=run_id, document_id=document_id, question=question,
+            planner_json=plan.model_dump(mode="json"),
+            execution_bundle_json=bundle.model_dump(mode="json"),
+            verifier_status=ver_status, verifier_errors=ver_errors,
+            model_name=self.model_name,
+        )
+        yield {"event": "done", "data": {
+            "qa_id": qa_id,
+            "document_id": document_id,
+            "verification_status": ver_status,
+            "verifier_errors": ver_errors,
+            "result_status": audit_run.get("overall_audit_status", "FAIL"),
+            "answer": final_prose,
+            "reasoning": "".join(reasoning_parts) or None,
+            "stored_data": {
+                "verification_status": ver_status,
+                "query_plan": plan.model_dump(mode="json"),
+                "verified_execution_bundle": bundle.model_dump(mode="json"),
+                "matched_line_items": bundle.evidence_rows,
+            },
+        }}
 

@@ -59,6 +59,7 @@ class TransactionRecord(BaseModel):
         Invalid decimal strings remain recorded in raw_fields for validators to catch.
         """
         raw_fields = dict(data)
+        nested_raw = data.get("raw_fields") if isinstance(data.get("raw_fields"), dict) else {}
 
         def _try_dec(key: str) -> Optional[Decimal]:
             val = data.get(key)
@@ -96,7 +97,7 @@ class TransactionRecord(BaseModel):
 
         txn_id = str(data.get("transaction_id", "")).strip()
         row_uid = str(data.get("row_uid") or txn_id).strip()
-        sl_raw = data.get("sl_no") if data.get("sl_no") is not None else raw_fields.get("sl_no")
+        sl_raw = data.get("sl_no") if data.get("sl_no") is not None else nested_raw.get("sl_no")
         sl_no = str(sl_raw).strip() if sl_raw is not None and str(sl_raw).strip() != "" else None
 
         dr_val = _try_dec("debit")
@@ -104,18 +105,20 @@ class TransactionRecord(BaseModel):
         amt_val = _try_dec("amount")
         warnings: List[str] = list(data.get("normalization_warnings") or [])
 
-        raw_amt_text = data.get("raw_amount_text") or raw_fields.get("raw_amount_text")
+        raw_amt_text = data.get("raw_amount_text") or nested_raw.get("raw_amount_text")
         if raw_amt_text is not None and str(raw_amt_text).strip() != "":
             norm_res = normalize_amount(raw_amt_text)
             for w in norm_res.warnings:
                 if w not in warnings:
                     warnings.append(w)
 
-        is_blank = bool(data.get("is_blank_amount", False) or raw_fields.get("is_blank_null", False))
+        is_blank = bool(data.get("is_blank_amount", False) or nested_raw.get("is_blank_null", False))
         if dr_val is None and cr_val is None and amt_val is None:
             is_blank = True
 
-        if amt_val is None:
+        if is_blank:
+            amt_val = None
+        elif amt_val is None:
             if cr_val is not None and cr_val > Decimal("0"):
                 amt_val = cr_val
             elif dr_val is not None and dr_val > Decimal("0"):
@@ -133,7 +136,7 @@ class TransactionRecord(BaseModel):
             m_pref = str(acct_code).strip().split("/")[0].split("-")[0]
             acct_prefix = m_pref if m_pref.isdigit() else None
 
-        sec_raw = data.get("section") or raw_fields.get("side")
+        sec_raw = data.get("section") or nested_raw.get("side")
         if sec_raw:
             section = str(sec_raw).strip().upper()
         elif cr_val is not None and cr_val > Decimal("0") and (dr_val is None or dr_val == Decimal("0")):

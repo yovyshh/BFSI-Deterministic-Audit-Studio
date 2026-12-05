@@ -210,12 +210,29 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Ministral-3 structuring of Docling output failed: %s", exc)
 
-        return self._parse_markdown_deterministic(
+        det = self._parse_markdown_deterministic(
             md_text=md_text,
             doc_id=doc_id,
             source_filename=path.name,
             engine_name="deterministic_table",
         )
+        if det and det.get("transactions"):
+            return det
+
+        # Fallback to direct Ministral-3-14B Vision OCR when Docling misses degraded/skewed image tables
+        if (
+            self.llama_client is not None
+            and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+            and self.llama_client.health().get("status") == "online"
+        ):
+            try:
+                vis_res = VisionOCRAdapter(self.llama_client).extract_structured_document(path, document_id=doc_id)
+                if isinstance(vis_res, dict) and vis_res.get("transactions"):
+                    return vis_res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("VisionOCR fallback failed for %s: %s", path.name, exc)
+
+        return det
 
     def extract_pages(self, file_path: Path) -> List[OCRPageResult]:
         path = Path(file_path)

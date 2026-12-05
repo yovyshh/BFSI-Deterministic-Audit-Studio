@@ -10,13 +10,14 @@ Exposes:
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -324,6 +325,40 @@ def create_app(
     @application.post("/api/query")
     def run_query(req: QueryRequest) -> Dict[str, Any]:
         try:
+            if req.document_id and not req.compare_with:
+                out = pipeline.run_zero_trust_qa(
+                    document_id=req.document_id,
+                    question=req.question,
+                    use_llm=req.use_llm,
+                    max_tokens=max(req.max_tokens, 2048),
+                )
+                zt_res = out["zt_res"]
+                audit_run = out["audit_run"]
+                bundle = zt_res["execution_bundle"]
+                return {
+                    "qa_id": zt_res["qa_id"],
+                    "verification_status": zt_res["verifier_status"],
+                    "verifier_status": zt_res["verifier_status"],
+                    "verifier_errors": zt_res["verifier_errors"],
+                    "query_plan": zt_res["planner"],
+                    "verified_execution_bundle": bundle,
+                    "execution_bundle": bundle,
+                    "matched_line_items": bundle.get("evidence_rows", []),
+                    "mode": out["mode"],
+                    "intent_source": "zero_trust_4stage",
+                    "grounded_answer": {
+                        "question": req.question,
+                        "query_category": "ZERO_TRUST_4STAGE",
+                        "result_status": audit_run.get("overall_audit_status", "FAIL"),
+                        "answer_status": "NOT_IN_EVIDENCE" if zt_res["verifier_status"] == "NOT_IN_EVIDENCE" else "ANSWERED",
+                        "answer": zt_res["answer"],
+                        "source_documents": [req.document_id],
+                        "evidence_references": bundle.get("source_row_uids", []),
+                        "limitations": zt_res["verifier_errors"],
+                        "is_hypothetical": False,
+                    },
+                }
+
             return pipeline.query_document(
                 document_id=req.document_id,
                 question=req.question,
@@ -332,6 +367,8 @@ def create_app(
                 temperature=req.temperature,
                 max_tokens=req.max_tokens,
             )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -402,14 +439,16 @@ def create_app(
 
         llm_fn = None
         if req.use_llm and llama_client.health().get("status") == "online":
-            def _llm_call(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> str:
+            tok_budget = max(req.max_tokens, 2048)
+
+            def _llm_call(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
                 res = llama_client.chat(
                     messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
                     temperature=0.0,
-                    max_tokens=req.max_tokens,
+                    max_tokens=tok_budget,
                     response_format=schema,
                 )
-                return res.content
+                return {"content": res.content, "finish_reason": res.finish_reason}
             llm_fn = _llm_call
 
         zt = ZeroTrustQAPipeline(db=db, llm_callable=llm_fn)
@@ -444,6 +483,107 @@ def create_app(
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @application.post("/api/chat/stream")
+    async def unified_chat_stream(
+        prompt: str = Form(...),
+        document_id: Optional[str] = Form(default=None),
+        use_llm: bool = Form(default=True),
+        file: Optional[UploadFile] = File(default=None),
+    ) -> StreamingResponse:
+        saved_path: Optional[Path] = None
+        if file is not None and file.filename:
+            safe_name = Path(file.filename).name
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            saved_path = UPLOADS_DIR / safe_name
+            saved_path.write_bytes(await file.read())
+
+        def _sse(event: str, payload: Dict[str, Any]) -> str:
+            return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        def _event_gen():
+            active_doc_id = document_id.strip() if document_id and document_id.strip() else None
+            stage_a_payload: Optional[Dict[str, Any]] = None
+            try:
+                if saved_path is not None:
+                    yield _sse("status", {"message": f"Extracting & auditing {saved_path.name}..."})
+                    stage_a_payload = pipeline.ingest_and_process(
+                        file_path=saved_path,
+                        document_id=active_doc_id,
+                        use_vision_ocr=True,
+                    )
+                    active_doc_id = stage_a_payload["document_id"]
+                    yield _sse("meta", {"document_id": active_doc_id, "stage_a": stage_a_payload})
+                elif active_doc_id and pipeline.doc_repo.get_document(active_doc_id) is not None:
+                    if pipeline.audit_repo.get_current_audit_run(active_doc_id) is None:
+                        yield _sse("status", {"message": f"Running deterministic audit on {active_doc_id}..."})
+                        stage_a_payload = pipeline.process_existing(document_id=active_doc_id)
+
+                online = use_llm and llama_client.health().get("status") == "online"
+
+                if active_doc_id:
+                    from querying.zero_trust_qa import ZeroTrustQAPipeline
+
+                    llm_fn = None
+                    stream_fn = None
+                    if online:
+                        def _zt_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                            res = llama_client.chat(
+                                messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                                temperature=0.0,
+                                max_tokens=2048,
+                                response_format=schema,
+                            )
+                            return {"content": res.content, "finish_reason": res.finish_reason}
+
+                        def _zt_stream(sys_p: str, usr_p: str):
+                            return llama_client.chat_stream(
+                                messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+                                temperature=0.0,
+                                max_tokens=2048,
+                            )
+
+                        llm_fn = _zt_llm
+                        stream_fn = _zt_stream
+
+                    zt = ZeroTrustQAPipeline(db=db, llm_callable=llm_fn)
+                    for ev in zt.stream_ask(document_id=active_doc_id, question=prompt, stream_callable=stream_fn):
+                        if ev["event"] == "done" and stage_a_payload is not None:
+                            ev["data"]["stage_a"] = stage_a_payload
+                        yield _sse(ev["event"], ev["data"])
+                    return
+
+                # Direct streaming chat when no document is attached
+                if not online:
+                    yield _sse("error", {"message": "Ministral 3 14B (llama-server) is offline. Start the model or attach a document."})
+                    return
+
+                yield _sse("status", {"message": "Streaming Ministral 3 14B..."})
+                sys_prompt = load_default_system_prompt()
+                ans_parts: List[str] = []
+                reason_parts: List[str] = []
+                for chunk in llama_client.chat_stream(
+                    messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}],
+                    temperature=0.2,
+                    max_tokens=2048,
+                ):
+                    if chunk["type"] == "reasoning":
+                        reason_parts.append(chunk["delta"])
+                        yield _sse("thinking", {"delta": chunk["delta"]})
+                    elif chunk["type"] == "content":
+                        ans_parts.append(chunk["delta"])
+                        yield _sse("delta", {"delta": chunk["delta"]})
+                yield _sse("done", {
+                    "document_id": None,
+                    "verification_status": "DIRECT_MODEL",
+                    "answer": "".join(ans_parts),
+                    "reasoning": "".join(reason_parts) or None,
+                    "stored_data": {},
+                })
+            except Exception as exc:  # noqa: BLE001
+                yield _sse("error", {"message": str(exc)})
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
 
     return application
 

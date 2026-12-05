@@ -1,0 +1,187 @@
+"""
+HTTP-Level Integration Tests for Live Q&A Endpoint Wiring (TestClient).
+
+Verifies that:
+  1. Both live UI endpoints (`POST /api/query` and `POST /api/chat`) route
+     document-scoped queries through ZeroTrustQAPipeline (never legacy 5C
+     or domain_taxonomy `basel_cet1`).
+  2. `select_rows` numeric threshold (`strict_gt`, `strict_lt`) and
+     completeness (`only_blanks`, `only_explicit_zeros`) filters execute
+     deterministically in Python Decimal on the full Kakinada fixture.
+  3. Truncated Stage 3 LLM responses (`finish_reason="length"`) trigger
+     `FALLBACK_DETERMINISTIC_ONLY` with complete verified numbers.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi.testclient import TestClient
+
+from app.server import create_app
+from integrations.llama_server_client import LlamaChatResult, LlamaServerClient, _parse_structured_vision_json
+from tests.test_income_expenditure import KAKINADA_RAW_JSON
+
+TEST9_PROMPT = (
+    "List all non-zero expenditure items strictly under ₹50,000.00, "
+    "compute their combined total, state how many expenditure rows were excluded "
+    "because they are blank versus explicitly printed as ₹0.00, and calculate "
+    "what percentage of the ₹7,38,151.00 expenditure footing discrepancy those "
+    "small-ticket items represent."
+)
+
+
+def _kakinada_fixture() -> Dict[str, Any]:
+    parsed = _parse_structured_vision_json(KAKINADA_RAW_JSON, "KAKINADA_TEST9", "kakinada.json", "test")
+    parsed["document_id"] = "KAKINADA_TEST9"
+    return parsed
+
+
+def _test9_plan_json() -> str:
+    return json.dumps({
+        "feasibility": "ANSWERABLE",
+        "missing_evidence": [],
+        "false_premise_notes": [],
+        "steps": [
+            {"step_id": "s_small", "op": "select_rows", "args": {"section": "EXPENDITURE", "strict_gt": "0", "strict_lt": "50000.00"}},
+            {"step_id": "s_small_sum", "op": "sum_rows", "args": {"step_ref": "s_small"}},
+            {"step_id": "s_blanks", "op": "select_rows", "args": {"section": "EXPENDITURE", "only_blanks": True}},
+            {"step_id": "s_blanks_cnt", "op": "count_rows", "args": {"step_ref": "s_blanks"}},
+            {"step_id": "s_zeros", "op": "select_rows", "args": {"section": "EXPENDITURE", "only_explicit_zeros": True}},
+            {"step_id": "s_zeros_cnt", "op": "count_rows", "args": {"step_ref": "s_zeros"}},
+            {"step_id": "s_calc_exp", "op": "get_summary_metric", "args": {"metric_key": "total_debits"}},
+            {"step_id": "s_rep_exp", "op": "get_summary_metric", "args": {"metric_key": "reported_total_debits"}},
+            {"step_id": "s_disc", "op": "subtract", "args": {"left_ref": "s_calc_exp", "right_ref": "s_rep_exp"}},
+            {"step_id": "s_pct", "op": "ratio_pct", "args": {"numerator_ref": "s_small_sum", "denominator_ref": "s_disc"}},
+        ],
+    })
+
+
+def _setup_client_with_kakinada(tmp_path: Path) -> TestClient:
+    app = create_app(db_path=tmp_path / "live_qa.db", llama_url="http://127.0.0.1:19999")
+    client = TestClient(app)
+    fixture_bytes = json.dumps(_kakinada_fixture()).encode("utf-8")
+    up = client.post(
+        "/api/pipeline/upload",
+        files={"file": ("kakinada.json", fixture_bytes, "application/json")},
+        data={"document_id": "KAKINADA_TEST9", "profile": "INCOME_EXPENDITURE_AUDIT", "use_vision_ocr": "false"},
+    )
+    assert up.status_code == 200, up.text
+    return client
+
+
+def _assert_test9_bundle(body: Dict[str, Any]) -> None:
+    raw_dump = json.dumps(body)
+    assert "basel_cet1" not in raw_dump
+    assert "lump_sum_concentration" not in raw_dump
+    assert body["verification_status"] in {"VERIFIED_PASS", "REPAIRED_PASS", "FALLBACK_DETERMINISTIC_ONLY"}
+
+    bundle = body["verified_execution_bundle"]
+    ev_rows = bundle["evidence_rows"]
+    small_rows = [
+        r for r in ev_rows
+        if r["section"] == "EXPENDITURE" and not r["is_blank_amount"] and r["amount"] not in (None, "0.00")
+    ]
+    assert [r["sl_no"] for r in small_rows] == ["6", "7", "10", "11", "14", "16", "17"]
+
+    blank_rows = [r for r in ev_rows if r["section"] == "EXPENDITURE" and r["is_blank_amount"]]
+    assert [r["sl_no"] for r in blank_rows] == ["3", "4", "5"]
+
+    zero_rows = [
+        r for r in ev_rows
+        if r["section"] == "EXPENDITURE" and not r["is_blank_amount"] and r["amount"] == "0.00"
+    ]
+    assert [r["sl_no"] for r in zero_rows] == ["13", "15"]
+
+    metric_vals = {m["step_id"]: m["value"] for m in bundle["metrics"]}
+    assert metric_vals["s_small_sum"] == "117500.00"
+    assert metric_vals["s_blanks_cnt"] == "3"
+    assert metric_vals["s_zeros_cnt"] == "2"
+    assert metric_vals["s_disc"] == "738151.00"
+    assert metric_vals["s_pct"] == "15.92"
+
+
+def test_live_qa_endpoints_test9_verified_pass(tmp_path: Path, monkeypatch):
+    client = _setup_client_with_kakinada(tmp_path)
+
+    monkeypatch.setattr(LlamaServerClient, "health", lambda self: {"status": "online", "http_status": 200, "detail": "mock"})
+
+    def _mock_chat(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.2,
+        max_tokens: int = 1536,
+        timeout: float = 180.0,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> LlamaChatResult:
+        if response_format is not None:
+            return LlamaChatResult(content=_test9_plan_json(), finish_reason="stop")
+        return LlamaChatResult(
+            content=(
+                "The 7 non-zero expenditure items strictly under the threshold total {{M1}}. "
+                "Excluded {{M2}} blank rows (#3, #4, #5) and {{M3}} explicit zero rows (#13, #15). "
+                "These items represent {{M7}} of the {{M6}} expenditure footing discrepancy."
+            ),
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(LlamaServerClient, "chat", _mock_chat)
+
+    # 1. Hit Evidence-Grounded Q&A endpoint (/api/query)
+    res_q = client.post(
+        "/api/query",
+        json={"document_id": "KAKINADA_TEST9", "question": TEST9_PROMPT, "use_llm": True},
+    )
+    assert res_q.status_code == 200, res_q.text
+    body_q = res_q.json()
+    assert body_q["verification_status"] == "VERIFIED_PASS"
+    _assert_test9_bundle(body_q)
+    assert "117500.00" in body_q["grounded_answer"]["answer"]
+    assert "15.92%" in body_q["grounded_answer"]["answer"]
+
+    # 2. Hit Unified Audit Chat endpoint (/api/chat) with the same prompt containing "strictly"
+    res_c = client.post(
+        "/api/chat",
+        data={"document_id": "KAKINADA_TEST9", "prompt": TEST9_PROMPT, "use_llm": "true"},
+    )
+    assert res_c.status_code == 200, res_c.text
+    body_c = res_c.json()
+    assert body_c["verification_status"] == "VERIFIED_PASS"
+    assert "Zero-Trust" in body_c["route"]
+    _assert_test9_bundle(body_c)
+
+
+def test_live_qa_endpoint_truncation_triggers_deterministic_fallback(tmp_path: Path, monkeypatch):
+    client = _setup_client_with_kakinada(tmp_path)
+
+    monkeypatch.setattr(LlamaServerClient, "health", lambda self: {"status": "online", "http_status": 200, "detail": "mock"})
+
+    def _mock_truncated_chat(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.2,
+        max_tokens: int = 1536,
+        timeout: float = 180.0,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> LlamaChatResult:
+        if response_format is not None:
+            return LlamaChatResult(content=_test9_plan_json(), finish_reason="stop")
+        return LlamaChatResult(
+            content="1. Verify if missing amounts (e.g.,",
+            finish_reason="length",
+        )
+
+    monkeypatch.setattr(LlamaServerClient, "chat", _mock_truncated_chat)
+
+    res_q = client.post(
+        "/api/query",
+        json={"document_id": "KAKINADA_TEST9", "question": TEST9_PROMPT, "use_llm": True},
+    )
+    assert res_q.status_code == 200, res_q.text
+    body_q = res_q.json()
+    assert body_q["verification_status"] == "FALLBACK_DETERMINISTIC_ONLY"
+    _assert_test9_bundle(body_q)
+    assert "117500.00" in body_q["grounded_answer"]["answer"]
+    assert "15.92%" in body_q["grounded_answer"]["answer"]

@@ -20,7 +20,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import requests
 
@@ -190,6 +190,67 @@ def _parse_structured_vision_json(
             "transactions": t_txns,
         }
 
+    if payload.get("document_type") == "audit_schedule" or isinstance(payload.get("schedule_items"), list):
+        schedule_items = payload.get("schedule_items") or []
+        s_txns: List[Dict[str, Any]] = []
+        default_date = _normalize_date_str(payload.get("default_date")) or "2024-12-31"
+        for idx, item in enumerate(schedule_items, start=1):
+            if not isinstance(item, dict):
+                continue
+            desc = str(item.get("description") or "").strip()
+            if not desc:
+                continue
+            sl_val = str(item.get("sl_no") or idx).strip()
+            sec_val = str(item.get("section") or "SCHEDULE").strip().upper()
+            raw_amt = item.get("amount")
+            clean_amt = _clean_money_str(raw_amt, default_zero=False)
+            is_blank = clean_amt is None
+            s_txns.append({
+                "transaction_id": f"SCH_{idx:04d}",
+                "row_uid": f"SCH_{idx:04d}",
+                "document_id": doc_id,
+                "sl_no": sl_val,
+                "section": sec_val,
+                "date": default_date,
+                "description": desc,
+                "reference": f"SCH-{sl_val}",
+                "debit": clean_amt if clean_amt is not None else "0.00",
+                "credit": "0.00",
+                "amount": clean_amt,
+                "is_blank_amount": is_blank,
+                "running_balance": None,
+                "currency": currency,
+                "source_page": 1,
+                "source_bbox": None,
+                "raw_extracted_text": f"[{sec_val} #{sl_val}] {desc} | amount={raw_amt!r}",
+                "extraction_method": method,
+                "extraction_confidence": 0.92,
+                "raw_fields": {
+                    "side": sec_val,
+                    "sl_no": sl_val,
+                    "raw_amount_text": str(raw_amt) if raw_amt is not None else None,
+                    "is_blank_null": is_blank,
+                },
+            })
+        return {
+            "document_id": doc_id,
+            "statement_id": str(payload.get("statement_id") or doc_id),
+            "document_type": "invoice_or_ledger",
+            "account_reference": str(payload.get("account_reference") or payload.get("institution_name") or "").strip(),
+            "currency": currency,
+            "statement_period": payload.get("statement_period"),
+            "opening_balance": None,
+            "reported_closing_balance": None,
+            "reported_total_credits": _clean_money_str(payload.get("reported_total_credits"), default_zero=False),
+            "reported_total_debits": _clean_money_str(
+                payload.get("reported_total_debits") or payload.get("printed_total"), default_zero=False
+            ),
+            "reported_transaction_count": None,
+            "extraction_method": method,
+            "source_filename": source_filename,
+            "transactions": s_txns,
+        }
+
     raw_txns = payload.get("transactions")
     if not isinstance(raw_txns, list):
         return None
@@ -353,6 +414,7 @@ class LlamaChatResult:
     usage: Dict[str, Any] = field(default_factory=dict)
     latency_ms: int = 0
     model: str = "Ministral-3-14B-Reasoning-2512-Q4_K_M"
+    finish_reason: Optional[str] = None
 
 
 class LlamaServerClient:
@@ -406,6 +468,7 @@ class LlamaServerClient:
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
         choices = data.get("choices") or []
+        finish_reason = choices[0].get("finish_reason") if choices else None
         msg = choices[0].get("message", {}) if choices else {}
         raw_content = msg.get("content") or ""
         raw_reasoning = msg.get("reasoning_content")
@@ -427,7 +490,109 @@ class LlamaServerClient:
             usage=data.get("usage") or {},
             latency_ms=latency_ms,
             model=data.get("model") or "Ministral-3-14B-Reasoning-2512-Q4_K_M",
+            finish_reason=finish_reason,
         )
+
+    def chat_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        timeout: float = 180.0,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream real tokens from llama-server /v1/chat/completions (SSE)."""
+        payload: Dict[str, Any] = {
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+
+        in_think = False
+        tag_buf = ""
+        finish_reason: Optional[str] = None
+
+        def _emit_text(text: str) -> Iterator[Dict[str, Any]]:
+            nonlocal in_think, tag_buf
+            buf = tag_buf + text
+            tag_buf = ""
+            while buf:
+                if not in_think:
+                    idx = buf.find("[THINK]")
+                    if idx != -1:
+                        if idx > 0:
+                            yield {"type": "content", "delta": buf[:idx]}
+                        buf = buf[idx + 7 :]
+                        in_think = True
+                        continue
+                    # Hold partial "[THINK]" prefix if split across chunks
+                    partial = next(
+                        (k for k in range(min(len(buf), 6), 0, -1) if "[THINK]".startswith(buf[-k:])),
+                        0,
+                    )
+                    if partial:
+                        if len(buf) > partial:
+                            yield {"type": "content", "delta": buf[:-partial]}
+                        tag_buf = buf[-partial:]
+                    else:
+                        yield {"type": "content", "delta": buf}
+                    break
+                else:
+                    idx = buf.find("[/THINK]")
+                    if idx != -1:
+                        if idx > 0:
+                            yield {"type": "reasoning", "delta": buf[:idx]}
+                        buf = buf[idx + 8 :]
+                        in_think = False
+                        continue
+                    partial = next(
+                        (k for k in range(min(len(buf), 7), 0, -1) if "[/THINK]".startswith(buf[-k:])),
+                        0,
+                    )
+                    if partial:
+                        if len(buf) > partial:
+                            yield {"type": "reasoning", "delta": buf[:-partial]}
+                        tag_buf = buf[-partial:]
+                    else:
+                        yield {"type": "reasoning", "delta": buf}
+                    break
+
+        with httpx.Client(timeout=timeout) as client:
+            with client.stream("POST", f"{self.base_url}/v1/chat/completions", json=payload) as resp:
+                resp.raise_for_status()
+                for raw_line in resp.iter_lines():
+                    if not raw_line:
+                        continue
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    c0 = choices[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = c0["finish_reason"]
+                    delta = c0.get("delta") or {}
+                    rc = delta.get("reasoning_content")
+                    if rc:
+                        yield {"type": "reasoning", "delta": rc}
+                    ct = delta.get("content")
+                    if ct:
+                        yield from _emit_text(ct)
+
+        if tag_buf:
+            yield {"type": "reasoning" if in_think else "content", "delta": tag_buf}
+        yield {"type": "done", "finish_reason": finish_reason}
 
     def chat_with_image(
         self,
@@ -632,6 +797,17 @@ class VisionOCRAdapter(BaseOCRAdapter):
         "  ],\n"
         '  "expenditure_items": [\n'
         '    {"sl_no": 1, "description": "exact text", "amount": "verbatim text or null if cell is blank"}\n'
+        "  ]\n"
+        "}\n\n"
+        "CASE C — Any Other Financial/Audit Schedule, KYC/UBO Ownership Chain, LCR/RWA, or SoD Table:\n"
+        "{\n"
+        '  "document_type": "audit_schedule",\n'
+        '  "account_reference": "entity/institution name",\n'
+        '  "currency": "USD/EUR/INR",\n'
+        '  "statement_period": "string or null",\n'
+        '  "reported_total_debits": "printed grand/control total if present, else null",\n'
+        '  "schedule_items": [\n'
+        '    {"sl_no": "1 or row ID (e.g. SH-03)", "section": "TABLE_SECTION_NAME", "description": "full row label with all columns/percentages/details", "amount": "primary numeric value or percentage (plain decimal) or null if blank"}\n'
         "  ]\n"
         "}\n\n"
         "Critical Rules:\n"
