@@ -435,6 +435,11 @@ html, body {
   border-color: rgba(59, 130, 246, 0.6);
 }
 
+.composer-box.drag-over {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
 .upload-btn {
   display: inline-flex;
   align-items: center;

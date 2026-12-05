@@ -426,11 +426,59 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  $("fileInput").addEventListener("change", () => {
-    const f = $("fileInput").files[0] || null;
+  const attachFileObj = (f) => {
+    if (!f) return;
     state.attachedFile = f;
-    state.attachedPreviewUrl = f && f.type.startsWith("image/") ? URL.createObjectURL(f) : null;
+    state.attachedPreviewUrl = f.type && f.type.startsWith("image/") ? URL.createObjectURL(f) : null;
     renderAttachmentBar();
+  };
+
+  $("fileInput").addEventListener("change", () => {
+    attachFileObj($("fileInput").files[0] || null);
+  });
+
+  // Drag & drop anywhere on the app
+  const dropZone = document.body;
+  const composerBox = $("chatForm");
+  let dragDepth = 0;
+
+  dropZone.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth++;
+    composerBox.classList.add("drag-over");
+  });
+
+  dropZone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  });
+
+  dropZone.addEventListener("dragleave", (e) => {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) composerBox.classList.remove("drag-over");
+  });
+
+  dropZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    composerBox.classList.remove("drag-over");
+    const f = e.dataTransfer?.files?.[0] || null;
+    if (f) attachFileObj(f);
+  });
+
+  // Also allow pasting an image from clipboard
+  $("chatInput").addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) {
+          attachFileObj(f);
+          break;
+        }
+      }
+    }
   });
 
   updateComposerState();
