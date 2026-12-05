@@ -164,6 +164,8 @@ def validate_query_plan(
     valid_uids = {t.row_uid or t.transaction_id for t in doc.transactions}
     subtotal_uids = {t.row_uid or t.transaction_id for t in doc.transactions if t.is_subtotal_row}
     defined_steps: Set[str] = set()
+    step_ops: Dict[str, str] = {}
+    row_list_ops = {"select_rows", "select_duplicate_excess_rows", "find_exact_matches"}
 
     # Row-Reference Binding Guard: explicit section + sl_no in question must not be substituted with grand totals
     explicit_row_refs = _ROW_REF_RE.findall(question or "")
@@ -215,15 +217,22 @@ def validate_query_plan(
             ref = str(args.get("step_ref") or "")
             if ref not in defined_steps:
                 errors.append(f"Step '{step.step_id}': unknown step_ref '{ref}'.")
+            elif step_ops.get(ref) not in row_list_ops:
+                errors.append(f"Step '{step.step_id}': '{ref}' is not a row-selection step.")
         elif step.op in {"subtract", "add", "ratio_pct"}:
             lref = str(args.get("left_ref") or args.get("numerator_ref") or "")
             rref = str(args.get("right_ref") or args.get("denominator_ref") or "")
             if lref not in defined_steps:
                 errors.append(f"Step '{step.step_id}': unknown left_ref '{lref}'.")
+            elif step_ops.get(lref) in row_list_ops or step_ops.get(lref) == "group_sum":
+                errors.append(f"Step '{step.step_id}': '{lref}' is a row list (from {step_ops.get(lref)}); wrap it in sum_rows/count_rows before '{step.op}'.")
             if rref not in defined_steps:
                 errors.append(f"Step '{step.step_id}': unknown right_ref '{rref}'.")
+            elif step_ops.get(rref) in row_list_ops or step_ops.get(rref) == "group_sum":
+                errors.append(f"Step '{step.step_id}': '{rref}' is a row list (from {step_ops.get(rref)}); wrap it in sum_rows/count_rows before '{step.op}'.")
 
         defined_steps.add(step.step_id)
+        step_ops[step.step_id] = step.op
 
     # Duplicate-Reversal & Sign / Adjusted-Denominator Sanity Checks
     dup_info = DuplicateDetectionEngine.detect(doc)
@@ -652,8 +661,17 @@ def execute_query_plan(
                 ))
 
         elif op in {"subtract", "add"}:
-            l_val: Decimal = step_values[args["left_ref"]]
-            r_val: Decimal = step_values[args["right_ref"]]
+            def _to_dec(v: Any) -> Decimal:
+                if isinstance(v, Decimal):
+                    return v
+                if isinstance(v, list):
+                    return sum((_row_numeric_amount(t) or Decimal("0.00") for t in v), Decimal("0.00"))
+                if v is None:
+                    return Decimal("0.00")
+                return Decimal(str(v))
+
+            l_val: Decimal = _to_dec(step_values.get(args["left_ref"]))
+            r_val: Decimal = _to_dec(step_values.get(args["right_ref"]))
             res = (l_val - r_val) if op == "subtract" else (l_val + r_val)
             uids = list(dict.fromkeys(step_uids.get(args["left_ref"], []) + step_uids.get(args["right_ref"], [])))
             step_values[step.step_id] = res
@@ -671,8 +689,17 @@ def execute_query_plan(
             ))
 
         elif op == "ratio_pct":
-            num: Decimal = step_values[args["numerator_ref"]]
-            den: Decimal = step_values[args["denominator_ref"]]
+            def _to_dec_r(v: Any) -> Decimal:
+                if isinstance(v, Decimal):
+                    return v
+                if isinstance(v, list):
+                    return sum((_row_numeric_amount(t) or Decimal("0.00") for t in v), Decimal("0.00"))
+                if v is None:
+                    return Decimal("0.00")
+                return Decimal(str(v))
+
+            num: Decimal = _to_dec_r(step_values.get(args["numerator_ref"]))
+            den: Decimal = _to_dec_r(step_values.get(args["denominator_ref"]))
             pct = ((num / den) * HUNDRED).quantize(Q2, rounding=ROUND_HALF_UP) if den != Decimal("0") else Decimal("0.00")
             uids = list(dict.fromkeys(step_uids.get(args["numerator_ref"], []) + step_uids.get(args["denominator_ref"], [])))
             step_values[step.step_id] = pct
