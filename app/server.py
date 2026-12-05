@@ -580,10 +580,48 @@ def create_app(
                         "audit_findings": findings,
                         "line_items": line_items,
                     }
+                    compact_summary = {k: v for k, v in summary.items() if v is not None}
+                    compact_findings = [
+                        {
+                            "rule_id": f.get("rule_id"),
+                            "status": f.get("status"),
+                            "summary": f.get("summary"),
+                            "variance": f.get("variance"),
+                        }
+                        for f in findings
+                    ]
+                    compact_items = [
+                        {
+                            "sl": t.sl_no or (t.row_uid or t.transaction_id),
+                            "sec": t.section,
+                            "desc": t.description,
+                            "amt": str(t.amount) if t.amount is not None else (
+                                str(t.credit) if (t.credit and t.credit > 0) else (
+                                    str(t.debit) if (t.debit and t.debit > 0) else ("BLANK" if t.is_blank_amount else "0.00")
+                                )
+                            ),
+                            **({"subtotal": True} if t.is_subtotal_row else {}),
+                        }
+                        for t in doc.transactions
+                    ]
+                    llm_context = {
+                        "document_id": doc.document_id,
+                        "profile": doc.document_profile.value,
+                        "currency": doc.currency,
+                        "reported_total_credits": stored_payload["reported_total_credits"],
+                        "reported_total_debits": stored_payload["reported_total_debits"],
+                        "financial_summary": compact_summary,
+                        "audit_findings": compact_findings,
+                        "line_items": compact_items,
+                    }
+                    ctx_json = json.dumps(llm_context, ensure_ascii=False, separators=(",", ":"))
+                    if len(ctx_json) > 16000:
+                        llm_context["line_items"] = compact_items[:80]
+                        llm_context["line_items_truncated"] = f"Showing first 80 of {len(compact_items)} rows"
+                        ctx_json = json.dumps(llm_context, ensure_ascii=False, separators=(",", ":"))
                     user_msg = (
                         f"USER QUESTION:\n{prompt}\n\n"
-                        f"VERIFIED ENGINE DATA (SQLite Knowledge Store):\n"
-                        f"{json.dumps(stored_payload, ensure_ascii=False)}"
+                        f"VERIFIED ENGINE DATA:\n{ctx_json}"
                     )
                     messages = [
                         {"role": "system", "content": _PLAYGROUND_SYSTEM_PROMPT},
