@@ -4,6 +4,10 @@ A **zero-trust, fail-closed, compute-first** financial intelligence and auditing
 
 > **Core Architecture Principle:** The LLM is **never** trusted to perform arithmetic, copy multi-digit numbers into tables, infer missing accounting facts, or pass an audit on its own. Python `Decimal` owns normalization, validation, audit rules, query execution, equation verification, and deterministic fallback rendering.
 
+## End-to-End Pipeline Architecture
+
+![BFSI Deterministic Audit Studio — Zero-Trust Pipeline Architecture](docs/pipeline_architecture.png)
+
 ---
 
 ## Key Capabilities
@@ -107,7 +111,7 @@ py -3.12 main.py report --document-id STMT001
 py -3.12 -m pytest tests -v
 ```
 
-Latest verified run: **37 passed, 1 warning in 7.75s**.
+Latest verified run: **44 passed, 1 warning in 9.42s**.
 
 ---
 

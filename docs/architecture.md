@@ -8,6 +8,10 @@ All financial arithmetic (`Python Decimal`), balance reconciliation, running-bal
 
 During **Stage B (Question Answering)**, the Query Router retrieves verified precomputed results (or executes controlled, logged on-demand `Decimal` calculations) and supplies grounded evidence to **Ministral 3 AuditV4** (or `MockLLMAdapter`), which explains the verified results without ever computing or altering financial figures.
 
+## End-to-End Architecture Diagram
+
+![BFSI Deterministic Audit Studio — Zero-Trust Pipeline Architecture](pipeline_architecture.png)
+
 ## End-to-End Architecture Flowchart
 
 ```mermaid
