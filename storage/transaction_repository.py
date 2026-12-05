@@ -10,13 +10,28 @@ from __future__ import annotations
 
 import json
 import uuid
-from decimal import Decimal
+from datetime import date as _dt_date, datetime as _dt_datetime
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 from schemas.document import FinancialDocument
 from schemas.money import format_money, parse_decimal_strict
 from schemas.transaction import TransactionRecord
 from .database import DatabaseManager
+
+
+def _to_minor_units(val: Optional[Decimal], currency: str = "") -> Optional[int]:
+    if val is None:
+        return None
+    scale = 0 if (currency or "").upper() == "JPY" else 2
+    return int((val * (Decimal(10) ** scale)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _date_to_epoch_day(date_str: str) -> Optional[int]:
+    try:
+        return (_dt_datetime.strptime(str(date_str or "").strip(), "%Y-%m-%d").date() - _dt_date(1970, 1, 1)).days
+    except ValueError:
+        return None
 
 
 class TransactionRepository:
@@ -29,6 +44,13 @@ class TransactionRepository:
         """Persist all normalized transactions + raw provenance evidence for doc.version."""
         with self.db.connect() as conn:
             for txn in doc.transactions:
+                eff_curr = txn.currency or doc.currency
+                eff_amt = txn.amount
+                if eff_amt is None and not txn.is_blank_amount:
+                    if txn.credit is not None and txn.credit > 0:
+                        eff_amt = txn.credit
+                    elif txn.debit is not None and txn.debit > 0:
+                        eff_amt = txn.debit
                 conn.execute(
                     """
                     INSERT INTO transactions (
@@ -37,8 +59,9 @@ class TransactionRepository:
                         quantity, unit_rate,
                         running_balance, raw_amount_text, is_blank_amount, is_subtotal_row,
                         normalization_warnings_json, currency, source_page, source_bbox_json,
-                        raw_extracted_text, extraction_method, extraction_confidence, raw_fields_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        raw_extracted_text, extraction_method, extraction_confidence, raw_fields_json,
+                        debit_minor, credit_minor, amount_minor, running_balance_minor, txn_epoch_day
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc.document_id,
@@ -52,23 +75,28 @@ class TransactionRepository:
                         txn.account_code,
                         txn.account_code_prefix,
                         txn.reference,
-                        format_money(txn.debit, txn.currency or doc.currency),
-                        format_money(txn.credit, txn.currency or doc.currency),
-                        format_money(txn.amount, txn.currency or doc.currency),
+                        format_money(txn.debit, eff_curr),
+                        format_money(txn.credit, eff_curr),
+                        format_money(txn.amount, eff_curr),
                         str(txn.quantity) if txn.quantity is not None else None,
-                        format_money(txn.unit_rate, txn.currency or doc.currency),
-                        format_money(txn.running_balance, txn.currency or doc.currency),
+                        format_money(txn.unit_rate, eff_curr),
+                        format_money(txn.running_balance, eff_curr),
                         txn.raw_amount_text,
                         1 if txn.is_blank_amount else 0,
                         1 if txn.is_subtotal_row else 0,
                         json.dumps(txn.normalization_warnings),
-                        txn.currency or doc.currency,
+                        eff_curr,
                         txn.source_page,
                         json.dumps(txn.source_bbox) if txn.source_bbox is not None else None,
                         txn.raw_extracted_text,
                         txn.extraction_method,
                         txn.extraction_confidence,
                         json.dumps(txn.raw_fields, default=str),
+                        _to_minor_units(txn.debit, eff_curr),
+                        _to_minor_units(txn.credit, eff_curr),
+                        _to_minor_units(eff_amt, eff_curr),
+                        _to_minor_units(txn.running_balance, eff_curr),
+                        _date_to_epoch_day(txn.date),
                     ),
                 )
 

@@ -171,6 +171,126 @@ class BFSIAuditPipeline:
             ingest_info=ingest_info,
         )
 
+    def ingest_and_process_multi(
+        self,
+        file_paths: List[Path],
+        document_id: Optional[str] = None,
+        profile_name: str = "BANK_STATEMENT_INTEGRITY",
+        comparison_document_id: Optional[str] = None,
+        use_vision_ocr: bool = True,
+    ) -> Dict[str, Any]:
+        """Ingest multiple page files (e.g. p1 + p2 images) into a single combined FinancialDocument."""
+        paths = [Path(p) for p in file_paths]
+        if not paths:
+            raise ValueError("No files provided for multi-page ingestion.")
+        if len(paths) == 1:
+            return self.ingest_and_process(
+                file_path=paths[0],
+                document_id=document_id,
+                profile_name=profile_name,
+                comparison_document_id=comparison_document_id,
+                use_vision_ocr=use_vision_ocr,
+            )
+
+        if use_vision_ocr and is_docling_available():
+            if self._docling_adapter is None:
+                self._docling_adapter = DoclingOCRAdapter(llama_client=self.llama_client)
+            ocr_adapter = self._docling_adapter
+        elif use_vision_ocr and self.llama_client.health().get("status") == "online":
+            ocr_adapter = VisionOCRAdapter(self.llama_client)
+        else:
+            ocr_adapter = NoOpOCRAdapter()
+
+        ingestion_svc = DocumentIngestionService(self.db, ocr_adapter=ocr_adapter)
+        base_doc_id = (document_id or paths[0].stem).strip().upper()
+        merged_txns: List[Dict[str, Any]] = []
+        base_meta: Dict[str, Any] = {}
+        raw_texts: List[str] = []
+
+        for page_idx, p in enumerate(paths, start=1):
+            sub_id = f"{base_doc_id}_P{page_idx}"
+            page_doc = ingestion_svc.process_file(p, document_id=sub_id)
+            if page_idx == 1:
+                base_meta = {
+                    "document_type": page_doc.document_type,
+                    "document_profile": page_doc.document_profile.value,
+                    "account_reference": page_doc.account_reference,
+                    "currency": page_doc.currency,
+                    "statement_period": page_doc.statement_period,
+                    "opening_balance": str(page_doc.opening_balance) if page_doc.opening_balance is not None else None,
+                }
+            # Prefer totals/closing balance from later pages when present
+            for attr in (
+                "reported_closing_balance",
+                "reported_total_credits",
+                "reported_total_debits",
+                "reported_subtotal",
+                "tax_rate_pct",
+                "reported_tax_total",
+                "reported_grand_total",
+            ):
+                val = getattr(page_doc, attr, None)
+                if val is not None:
+                    base_meta[attr] = str(val)
+
+            for t in page_doc.transactions:
+                td = t.model_dump(mode="json")
+                orig_uid = td.get("row_uid") or td.get("transaction_id") or f"R{len(merged_txns)+1}"
+                prefixed_uid = f"P{page_idx}_{orig_uid}"
+                td["transaction_id"] = prefixed_uid
+                td["row_uid"] = prefixed_uid
+                td["document_id"] = base_doc_id
+                td["source_page"] = page_idx
+                merged_txns.append(td)
+            raw_texts.append(f"--- Page {page_idx}: {p.name} ---")
+
+        combined_payload = {
+            "document_id": base_doc_id,
+            "statement_id": base_doc_id,
+            **base_meta,
+            "source_filename": ", ".join(p.name for p in paths),
+            "extraction_method": f"multi_page:{ocr_adapter.engine_name}",
+            "transactions": merged_txns,
+            "metadata": {"pages": [p.name for p in paths], "notes": raw_texts},
+        }
+        doc = ingestion_svc.ingest_dict(
+            raw_payload=combined_payload,
+            document_id=base_doc_id,
+            extraction_method=combined_payload["extraction_method"],
+            source_filename=combined_payload["source_filename"],
+        )
+
+        effective_profile = (
+            "INCOME_EXPENDITURE_AUDIT"
+            if (doc.document_type == "income_expenditure_statement" and profile_name == "BANK_STATEMENT_INTEGRITY")
+            else profile_name
+        )
+        precomp = PrecomputationPipeline(self.db)
+        run_sum, summary, analytics, findings = precomp.process_document(
+            document_id=doc.document_id,
+            profile_name=effective_profile,
+            comparison_document_id=comparison_document_id,
+        )
+        ingest_info = {
+            "document_id": doc.document_id,
+            "version": doc.version,
+            "transaction_count": len(doc.transactions),
+            "extraction_method": doc.extraction_method,
+            "extraction_status": doc.extraction_status.value,
+            "data_quality_status": doc.data_quality_status.value,
+            "ocr_engine": ocr_adapter.engine_name,
+            "pages": len(paths),
+        }
+        return self._build_precomputation_payload(
+            document_id=doc.document_id,
+            profile_name=profile_name,
+            run_summary=run_sum,
+            summary=summary,
+            analytics=analytics,
+            findings=findings,
+            ingest_info=ingest_info,
+        )
+
     def process_existing(
         self,
         document_id: str,

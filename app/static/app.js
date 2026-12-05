@@ -3,8 +3,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   activeDocId: null,
   lastVerificationStatus: null,
-  attachedFile: null,
-  attachedPreviewUrl: null,
+  attachedFiles: [],
   isGenerating: false,
   abortController: null,
   userScrolledUp: false,
@@ -203,21 +202,27 @@ function autoResizeTextarea() {
 
 function renderAttachmentBar() {
   const bar = $("attachmentBar");
-  if (!state.attachedFile) {
+  if (!state.attachedFiles.length) {
     bar.style.display = "none";
     bar.innerHTML = "";
     return;
   }
   bar.style.display = "flex";
-  const thumbHtml = state.attachedPreviewUrl
-    ? `<img src="${state.attachedPreviewUrl}" alt="Preview" class="attachment-thumb" />`
-    : "";
-  bar.innerHTML = `<span class="attachment-chip">${thumbHtml}<span>${escapeHtml(state.attachedFile.name)}</span><button type="button" class="attachment-remove" id="removeAttachmentBtn" title="Remove">&times;</button></span>`;
-  $("removeAttachmentBtn").addEventListener("click", () => {
-    state.attachedFile = null;
-    state.attachedPreviewUrl = null;
-    $("fileInput").value = "";
-    renderAttachmentBar();
+  bar.innerHTML = state.attachedFiles
+    .map((item, idx) => {
+      const thumbHtml = item.previewUrl
+        ? `<img src="${item.previewUrl}" alt="Preview" class="attachment-thumb" />`
+        : "";
+      return `<span class="attachment-chip">${thumbHtml}<span>${escapeHtml(item.file.name)}</span><button type="button" class="attachment-remove" data-remove-idx="${idx}" title="Remove">&times;</button></span>`;
+    })
+    .join("");
+  bar.querySelectorAll("[data-remove-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-remove-idx"));
+      state.attachedFiles.splice(idx, 1);
+      $("fileInput").value = "";
+      renderAttachmentBar();
+    });
   });
 }
 
@@ -272,15 +277,15 @@ async function sendMessage() {
   const prompt = $("chatInput").value.trim();
   if (!prompt || state.isGenerating) return;
 
-  const file = state.attachedFile;
-  const previewUrl = state.attachedPreviewUrl;
-  appendUserMessage(prompt, file ? file.name : null, previewUrl);
+  const filesToSend = state.attachedFiles.map((x) => x.file);
+  const firstPreview = state.attachedFiles.find((x) => x.previewUrl)?.previewUrl || null;
+  const label = filesToSend.length ? filesToSend.map((f) => f.name).join(", ") : null;
+  appendUserMessage(prompt, label, firstPreview);
 
   $("chatInput").value = "";
   autoResizeTextarea();
-  if (file) {
-    state.attachedFile = null;
-    state.attachedPreviewUrl = null;
+  if (filesToSend.length) {
+    state.attachedFiles = [];
     $("fileInput").value = "";
     renderAttachmentBar();
   }
@@ -296,11 +301,15 @@ async function sendMessage() {
   try {
     const fd = new FormData();
     fd.append("prompt", prompt);
-    if (state.activeDocId && !file) {
+    if (state.activeDocId && !filesToSend.length) {
       fd.append("document_id", state.activeDocId);
     }
     fd.append("use_llm", "true");
-    if (file) fd.append("file", file);
+    if (filesToSend.length === 1) {
+      fd.append("file", filesToSend[0]);
+    } else if (filesToSend.length > 1) {
+      filesToSend.forEach((f) => fd.append("files", f));
+    }
 
     const resp = await fetch("/api/chat/stream", {
       method: "POST",
@@ -379,6 +388,10 @@ async function sendMessage() {
           techParts.push(`<details class="tech-details"><summary>Verified Audit &amp; SQLite JSON</summary><pre class="tech-pre">${escapeHtml(JSON.stringify(data.stored_data, null, 2))}</pre></details>`);
         }
         turn.techEl.innerHTML = techParts.join("");
+        const errs = data.verifier_errors || data.stored_data?.verifier_errors || [];
+        if (data.document_id && errs.some((e) => String(e).includes("EXTRACTION_INVALID"))) {
+          renderHitlReviewPanel(turn.wrap, data.document_id);
+        }
         scrollToBottomIfNeeded();
       }
     };
@@ -421,6 +434,78 @@ async function sendMessage() {
   }
 }
 
+async function renderHitlReviewPanel(container, documentId) {
+  try {
+    const resp = await fetch(`/api/documents/${encodeURIComponent(documentId)}/review`);
+    if (!resp.ok) return;
+    const rev = await resp.json();
+    const panel = document.createElement("div");
+    panel.className = "hitl-panel";
+    const rowsHtml = (rev.transactions || [])
+      .slice(0, 40)
+      .map(
+        (r) => `
+      <tr data-row-uid="${escapeHtml(r.row_uid)}">
+        <td>${escapeHtml(r.sl_no || r.row_uid)}</td>
+        <td><input type="text" class="hitl-input hitl-desc" value="${escapeHtml(r.description || "")}" /></td>
+        <td><input type="text" class="hitl-input hitl-amt" value="${escapeHtml(r.is_blank_amount ? "" : (r.amount ?? r.raw_amount_text ?? ""))}" placeholder="BLANK" /></td>
+      </tr>`
+      )
+      .join("");
+    panel.innerHTML = `
+      <div class="hitl-header">
+        <strong>HITL Extraction Review Required (${escapeHtml(rev.processing_status)})</strong>
+        <span>Correct any misread cell amounts below and click Approve to unlock verified Q&amp;A.</span>
+      </div>
+      <div class="table-wrap">
+        <table class="hitl-table">
+          <thead><tr><th>#</th><th>Description</th><th>Amount (${escapeHtml(rev.currency || "")})</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+      <div class="hitl-actions">
+        <button type="button" class="hitl-approve-btn">Approve &amp; Re-Run Audit</button>
+        <span class="hitl-status"></span>
+      </div>
+    `;
+    panel.querySelector(".hitl-approve-btn").addEventListener("click", async () => {
+      const btn = panel.querySelector(".hitl-approve-btn");
+      const st = panel.querySelector(".hitl-status");
+      btn.disabled = true;
+      st.textContent = "Re-running deterministic audit...";
+      const edited = Array.from(panel.querySelectorAll("tbody tr")).map((tr) => {
+        const amt = tr.querySelector(".hitl-amt").value.trim();
+        return {
+          row_uid: tr.getAttribute("data-row-uid"),
+          description: tr.querySelector(".hitl-desc").value,
+          amount: amt || null,
+          is_blank_amount: amt === "",
+        };
+      });
+      try {
+        const ap = await fetch(`/api/documents/${encodeURIComponent(documentId)}/approve-extraction`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ transactions: edited }),
+        });
+        const apData = await ap.json();
+        if (!ap.ok) throw new Error(apData.detail || `HTTP ${ap.status}`);
+        const newProc = apData.document?.processing_status || "PROCESSED";
+        state.lastVerificationStatus = newProc;
+        renderModeBanner();
+        st.textContent = `Approved (${newProc}). Ask your question again to run verified Q&A.`;
+      } catch (e) {
+        st.textContent = `Approval error: ${e.message}`;
+        btn.disabled = false;
+      }
+    });
+    container.appendChild(panel);
+    scrollToBottomIfNeeded();
+  } catch {
+    // ignore HITL panel fetch errors
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   pollRuntimeStatus();
   setInterval(pollRuntimeStatus, 5000);
@@ -454,15 +539,18 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  const attachFileObj = (f) => {
-    if (!f) return;
-    state.attachedFile = f;
-    state.attachedPreviewUrl = f.type && f.type.startsWith("image/") ? URL.createObjectURL(f) : null;
+  const attachFileList = (fileList) => {
+    const arr = Array.from(fileList || []).filter(Boolean);
+    if (!arr.length) return;
+    for (const f of arr) {
+      const previewUrl = f.type && f.type.startsWith("image/") ? URL.createObjectURL(f) : null;
+      state.attachedFiles.push({ file: f, previewUrl });
+    }
     renderAttachmentBar();
   };
 
   $("fileInput").addEventListener("change", () => {
-    attachFileObj($("fileInput").files[0] || null);
+    attachFileList($("fileInput").files);
   });
 
   // Drag & drop anywhere on the app
@@ -491,22 +579,22 @@ document.addEventListener("DOMContentLoaded", () => {
     e.preventDefault();
     dragDepth = 0;
     composerBox.classList.remove("drag-over");
-    const f = e.dataTransfer?.files?.[0] || null;
-    if (f) attachFileObj(f);
+    if (e.dataTransfer?.files?.length) {
+      attachFileList(e.dataTransfer.files);
+    }
   });
 
   // Also allow pasting an image from clipboard
   $("chatInput").addEventListener("paste", (e) => {
     const items = e.clipboardData?.items || [];
+    const pasted = [];
     for (const item of items) {
       if (item.kind === "file") {
         const f = item.getAsFile();
-        if (f) {
-          attachFileObj(f);
-          break;
-        }
+        if (f) pasted.push(f);
       }
     }
+    if (pasted.length) attachFileList(pasted);
   });
 
   updateComposerState();

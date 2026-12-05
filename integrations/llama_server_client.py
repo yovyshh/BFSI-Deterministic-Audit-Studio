@@ -26,6 +26,7 @@ import requests
 
 from config import PROJECT_ROOT
 from extraction.ocr_interface import BaseOCRAdapter, OCRPageResult
+from schemas.normalizer import normalize_numeric_string
 
 DEFAULT_LLAMA_SERVER_URL: str = os.environ.get("BFSI_LLAMA_SERVER_URL", "http://127.0.0.1:8081").rstrip("/")
 DEFAULT_LLAMA_SERVER_BIN: str = os.environ.get(
@@ -52,20 +53,16 @@ DEFAULT_SYSTEM_PROMPT_PATH: Path = Path(
 _THINK_BLOCK_RE = re.compile(r"\[THINK\](.*?)\[/THINK\]", flags=re.DOTALL | re.IGNORECASE)
 _XML_THINK_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.IGNORECASE | re.MULTILINE)
-_DASH_PLACEHOLDERS = {"", "-", "—", "–", "--", "n/a", "na", "none", "null"}
-_MONEY_STRIP_RE = re.compile(r"(?:rs\.?|inr|usd|eur|gbp|aed|sgd|jpy|[₹$€£,\s])", flags=re.IGNORECASE)
+_DASH_PLACEHOLDERS = {"", "-", "—", "–", "--", "n/a", "na", "none", "null", "nil"}
 _DATE_FORMATS = ("%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%d-%m-%Y", "%b %d, %Y", "%B %d, %Y")
-
-
-_SPACE_DECIMAL_RE = re.compile(r"(\d)\s+(\d{2})$")
 
 
 def _clean_money_str(val: Any, default_zero: bool = False) -> Optional[str]:
     """
     Normalize visible monetary strings:
       - Converts OCR space-separated decimals ('90,000 00' -> '90000.00')
-      - Strips currency symbols & Indian/US commas
-      - Maps dash/blank placeholders to '0.00' (when default_zero=True) or None
+      - Normalizes Indian/US ('8,54,20,000.00') and European ('5.270.934,81') grouping
+      - Maps dash/blank/NIL placeholders to '0.00' (when default_zero=True) or None
     """
     if val is None:
         return "0.00" if default_zero else None
@@ -75,11 +72,10 @@ def _clean_money_str(val: Any, default_zero: bool = False) -> Optional[str]:
     is_neg = text.startswith("(") and text.endswith(")")
     if is_neg:
         text = text[1:-1].strip()
-    # Handle OCR space-decimal trap when no decimal point is present (e.g. '90,000 00')
-    if "." not in text:
-        text = _SPACE_DECIMAL_RE.sub(r"\1.\2", text)
-    cleaned = _MONEY_STRIP_RE.sub("", text)
+    cleaned, _ = normalize_numeric_string(text)
     if not cleaned or cleaned.lower() in _DASH_PLACEHOLDERS:
+        return "0.00" if default_zero else None
+    if not re.match(r"^[+-]?\d+(?:\.\d+)?$", cleaned):
         return "0.00" if default_zero else None
     if is_neg and not cleaned.startswith("-"):
         cleaned = f"-{cleaned}"
@@ -386,11 +382,24 @@ def encode_image_to_data_url(image_path: Path) -> str:
 def preprocess_image_to_data_url(image_path: Path) -> str:
     """
     Enhance low-resolution or noisy financial statement images before vision OCR:
-      - Converts to RGB
-      - Upscales small images (min dimension < 1400px) up to max 2400px using LANCZOS
-      - Applies gentle contrast (1.15x) & sharpness (1.2x) enhancement
-    Falls back to raw base64 encoding if Pillow is unavailable or fails.
+      - Applies OpenCV deskewing + LAB CLAHE glare normalization + upscaling
+      - Converts to RGB PNG base64 data URL
+    Falls back to Pillow or raw base64 encoding if OpenCV/Pillow fail.
     """
+    from extraction.image_preprocessor import preprocess_image_cv2
+
+    prep_path, is_tmp = preprocess_image_cv2(image_path)
+    try:
+        if is_tmp:
+            b64 = base64.b64encode(prep_path.read_bytes()).decode("ascii")
+            return f"data:image/png;base64,{b64}"
+    finally:
+        if is_tmp and prep_path.exists():
+            try:
+                prep_path.unlink()
+            except OSError:
+                pass
+
     try:
         from io import BytesIO
         from PIL import Image, ImageEnhance, ImageOps
@@ -819,11 +828,12 @@ class VisionOCRAdapter(BaseOCRAdapter):
         "}\n\n"
         "Critical Rules:\n"
         "1. NEVER invent numbers or recalculate totals — copy printed totals verbatim.\n"
-        "2. In CASE C, NEVER drop Status/Compliance/Exception/Flag columns — always include them in `description` (e.g. `... | Status: Non-Compliant`).\n"
-        "2. For blank/empty amount cells, output `null` (do NOT convert blank cells to 0.00); for printed `00.00` or `0.00`, keep `\"0.00\"`.\n"
-        "3. Do NOT confuse treasury/account codes inside descriptions (e.g. `130/131`, `290/297`, `210-212`) with amounts.\n"
-        "4. If an amount has a space instead of a decimal dot (e.g. `90,000 00`), preserve it or write `90000.00` (NEVER `9000000.00`).\n"
-        "5. Output ONLY valid JSON."
+        "2. In CASE C, NEVER drop Status/Compliance/Exception/Flag columns — always include them in `description` (e.g. `... | Status: Non-Compliant`). For multi-period tables (`Current Period` vs `Prior Period`), extract the Current Period figure into `amount`.\n"
+        "3. For blank/empty/`NIL`/`-` amount cells, output `null` (do NOT convert blank cells to 0.00); for printed `00.00` or `0.00`, keep `\"0.00\"`.\n"
+        "4. Convert European numbers (`5.270.934,81`) into standard dot-decimals (`5270934.81`), or preserve them verbatim.\n"
+        "5. Do NOT confuse treasury/account codes inside descriptions (e.g. `130/131`, `290/297`, `210-212`) with amounts.\n"
+        "6. If an amount has a space instead of a decimal dot (e.g. `90,000 00`), preserve it or write `90000.00` (NEVER `9000000.00`).\n"
+        "7. Output ONLY valid JSON."
     )
 
     def __init__(self, client: Optional[LlamaServerClient] = None) -> None:

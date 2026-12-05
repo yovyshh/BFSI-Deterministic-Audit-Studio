@@ -27,7 +27,46 @@ _SUBTOTAL_RE = re.compile(
     r"^(?:sub[\s\-]*total|total\b|grand\s+total|carried\s+forward|brought\s+forward|c/f|b/f)\b",
     flags=re.IGNORECASE,
 )
-_BLANK_TOKENS = {"", "-", "—", "–", "--", "null", "none", "n/a", "na"}
+_BLANK_TOKENS = {"", "-", "—", "–", "--", "null", "none", "n/a", "na", "nil"}
+_THOUSANDS_DOT_ONLY_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+$")
+
+
+def normalize_numeric_string(raw: str) -> Tuple[str, List[str]]:
+    """
+    Normalize currency symbols, spaces, Indian/US grouping, European (1.234.567,89)
+    formatting, and OCR space-separated decimals into a standard '.'-decimal string.
+    Returns (cleaned_str, warnings).
+    """
+    warnings: List[str] = []
+    work = _CURRENCY_RE.sub("", (raw or "").strip()).strip()
+    work = re.sub(r"\s*(?:DR|CR)\s*$", "", work, flags=re.IGNORECASE).strip()
+
+    if _SPACE_DECIMAL_RE.search(work) and not re.search(r"[.,]\d{1,2}$", work):
+        prefix = work[:-2].rstrip()
+        dec2 = work[-2:]
+        prefix = prefix.replace(",", "").replace(".", "").replace(" ", "")
+        if prefix and prefix.lstrip("+-").isdigit():
+            work = f"{prefix}.{dec2}"
+            warnings.append("SPACE_DECIMAL_REPAIRED")
+            return work, warnings
+
+    work = work.replace(" ", "")
+    if "," in work and "." in work:
+        if work.rfind(",") > work.rfind("."):
+            # European format: 5.270.934,81 -> 5270934.81
+            work = work.replace(".", "").replace(",", ".")
+        else:
+            # US / Indian format: 8,54,20,000.00 -> 85420000.00
+            work = work.replace(",", "")
+    elif "," in work:
+        if work.count(",") == 1 and re.match(r"^[+-]?\d+,\d{1,2}$", work):
+            work = work.replace(",", ".")
+        else:
+            work = work.replace(",", "")
+    elif work.count(".") > 1 and _THOUSANDS_DOT_ONLY_RE.match(work):
+        work = work.replace(".", "")
+
+    return work, warnings
 
 
 @dataclass
@@ -75,14 +114,7 @@ def normalize_amount(raw: Any) -> NormalizedAmount:
         is_negative = True
         work = work[1:-1].strip()
 
-    work = re.sub(r"\s*(?:DR|CR)\s*$", "", work, flags=re.IGNORECASE).strip()
-    work = _CURRENCY_RE.sub("", work).strip()
-
-    if "." not in work and _SPACE_DECIMAL_RE.search(work):
-        work = _SPACE_DECIMAL_RE.sub(r"\1.\2", work)
-        warnings.append("SPACE_DECIMAL_REPAIRED")
-
-    work = work.replace(",", "").replace(" ", "")
+    work, warnings = normalize_numeric_string(work)
     if not work or work.lower() in _BLANK_TOKENS:
         return NormalizedAmount(value=None, raw_text=raw_text, is_blank=True, warnings=warnings)
 

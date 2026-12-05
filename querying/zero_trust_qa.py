@@ -14,13 +14,30 @@ import json
 import re
 import uuid
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
 from computation.duplicate_detection import DuplicateDetectionEngine
-from schemas.document import AuditStatus, DocumentProfile, FinancialDocument
+from querying.policy_and_units import (
+    AuditPolicyContext,
+    FinancialQuantity,
+    UnitMismatchError,
+    detect_document_scale,
+    extract_policy_context,
+)
+from querying.symbolic_sandbox import (
+    SandboxSecurityError,
+    execute_pal_code,
+    execute_readonly_sql,
+    minor_to_decimal,
+    validate_pal_ast,
+    validate_sql_text,
+)
+from schemas.document import AuditStatus, DocumentProfile, ExtractionStatus, FinancialDocument
 from schemas.money import format_money
+from schemas.normalizer import normalize_numeric_string
 from storage.audit_repository import AuditRepository
 from storage.database import DatabaseManager
 from storage.document_repository import DocumentRepository
@@ -68,6 +85,84 @@ ALLOWED_SUMMARY_KEYS: Set[str] = {
     "total_overbilling",
 }
 
+_COUNT_SUMMARY_KEYS: Set[str] = {
+    "transaction_count",
+    "credit_transaction_count",
+    "debit_transaction_count",
+    "zero_value_transaction_count",
+    "missing_amount_transaction_count",
+}
+_PCT_SUMMARY_KEYS: Set[str] = {"tax_rate_pct"}
+
+
+def _summary_metric_unit(key: str) -> str:
+    if key in _COUNT_SUMMARY_KEYS:
+        return "COUNT"
+    if key in _PCT_SUMMARY_KEYS:
+        return "PCT"
+    return "CURRENCY"
+
+
+def check_extraction_gate(
+    doc: FinancialDocument,
+    findings: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[List[str]]:
+    """
+    Fail-closed gate: withhold Q&A numeric computations when extraction itself is INVALID
+    or when a multi-row schedule extracted zero numeric amounts.
+    """
+    reasons: List[str] = []
+    if doc.extraction_status == ExtractionStatus.INVALID:
+        reasons.append(
+            "EXTRACTION_INVALID: Document extraction failed quality checks (unparseable or missing payload); "
+            "numeric calculations are withheld."
+        )
+    else:
+        for f in (findings or []):
+            if f.get("rule_id") == "QUAL-001" and "Extraction=INVALID" in str(f.get("summary") or ""):
+                reasons.append(f"EXTRACTION_INVALID: {f.get('summary')}")
+                break
+
+    if not reasons and len(doc.transactions) >= 3:
+        non_sub = [t for t in doc.transactions if not t.is_subtotal_row]
+        has_any_num = any(_row_numeric_amount(t) is not None for t in non_sub)
+        if non_sub and not has_any_num:
+            reasons.append(
+                "EXTRACTION_INVALID: Extracted table rows contain no parseable numeric amounts; "
+                "re-upload a clearer image or verify OCR extraction."
+            )
+    return reasons or None
+
+
+SemanticKind = Literal[
+    "SUBSET_TOTAL",
+    "ROW_COUNT",
+    "ROW_AMOUNT",
+    "RATIO_PCT",
+    "FOOTING_VARIANCE",
+    "BALANCE_TOTAL",
+    "NET_MOVEMENT",
+    "COUNT_DELTA",
+    "DELTA_METRIC",
+    "POLICY_COMPUTED",
+]
+
+_SUMMARY_SEMANTIC_KIND: Dict[str, SemanticKind] = {
+    "closing_balance_variance": "FOOTING_VARIANCE",
+    "net_movement_distortion": "FOOTING_VARIANCE",
+    "total_overbilling": "FOOTING_VARIANCE",
+    "net_movement": "NET_MOVEMENT",
+    "calculated_net_movement": "NET_MOVEMENT",
+    "reported_net_movement_implied": "NET_MOVEMENT",
+    "tax_rate_pct": "RATIO_PCT",
+}
+
+
+def _summary_semantic_kind(key: str) -> SemanticKind:
+    if key in _COUNT_SUMMARY_KEYS:
+        return "ROW_COUNT"
+    return _SUMMARY_SEMANTIC_KIND.get(key, "BALANCE_TOTAL")
+
 
 class PlanStep(BaseModel):
     step_id: str
@@ -84,6 +179,8 @@ class PlanStep(BaseModel):
         "ratio_pct",
         "group_sum",
         "find_exact_matches",
+        "sql_query",
+        "pal_compute",
     ]
     args: Dict[str, Any] = Field(default_factory=dict)
 
@@ -102,6 +199,9 @@ class VerifiedMetric(BaseModel):
     formatted: str
     formula: str
     source_row_uids: List[str] = Field(default_factory=list)
+    semantic_kind: SemanticKind = "BALANCE_TOTAL"
+    unit_kind: str = "CURRENCY"
+    scale_exp: int = 0
 
 
 class VerifiedExecutionBundle(BaseModel):
@@ -113,6 +213,19 @@ class VerifiedExecutionBundle(BaseModel):
     metrics: List[VerifiedMetric] = Field(default_factory=list)
     evidence_rows: List[Dict[str, Any]] = Field(default_factory=list)
     source_row_uids: List[str] = Field(default_factory=list)
+    policy_parameters: List[Dict[str, Any]] = Field(default_factory=list)
+    document_scale_label: str = "raw"
+
+
+class AuditClaim(BaseModel):
+    metric_token: str
+    claim_category: SemanticKind
+    statement: str
+
+
+class AuditClaimsResponse(BaseModel):
+    claims: List[AuditClaim] = Field(default_factory=list)
+    conclusion: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +242,7 @@ _DUP_REVERSAL_RE = re.compile(
 def _parse_opt_decimal(val: Any) -> Optional[Decimal]:
     if val is None or val == "":
         return None
-    cleaned = re.sub(r"[₹$€£,\s]", "", str(val))
+    cleaned, _ = normalize_numeric_string(str(val))
     if not cleaned:
         return None
     return Decimal(cleaned)
@@ -209,6 +322,7 @@ def validate_query_plan(
     subtotal_uids = {t.row_uid or t.transaction_id for t in doc.transactions if t.is_subtotal_row}
     defined_steps: Set[str] = set()
     step_ops: Dict[str, str] = {}
+    step_units: Dict[str, str] = {}
     row_list_ops = {"select_rows", "select_duplicate_excess_rows", "find_exact_matches"}
 
     # Row-Reference Binding Guard: explicit section + sl_no in question must not be substituted with grand totals
@@ -257,6 +371,21 @@ def validate_query_plan(
             key = str(args.get("metric_key") or "")
             if key not in ALLOWED_SUMMARY_KEYS:
                 errors.append(f"Step '{step.step_id}': unknown summary metric_key '{key}'.")
+        elif step.op == "sql_query":
+            sql_text = str(args.get("sql") or "")
+            try:
+                validate_sql_text(sql_text)
+            except SandboxSecurityError as exc:
+                errors.append(f"SQL_SANDBOX_ERROR in step '{step.step_id}': {exc}")
+        elif step.op == "pal_compute":
+            code_text = str(args.get("code") or "")
+            step_ref = args.get("step_ref")
+            if step_ref is not None and str(step_ref) not in defined_steps:
+                errors.append(f"Step '{step.step_id}': unknown step_ref '{step_ref}'.")
+            try:
+                validate_pal_ast(code_text)
+            except SandboxSecurityError as exc:
+                errors.append(f"PAL_SANDBOX_ERROR in step '{step.step_id}': {exc}")
         elif step.op in {"sum_rows", "count_rows", "group_sum"}:
             ref = str(args.get("step_ref") or "")
             if ref not in defined_steps:
@@ -274,9 +403,34 @@ def validate_query_plan(
                 errors.append(f"Step '{step.step_id}': unknown right_ref '{rref}'.")
             elif step_ops.get(rref) in row_list_ops or step_ops.get(rref) == "group_sum":
                 errors.append(f"Step '{step.step_id}': '{rref}' is a row list (from {step_ops.get(rref)}); wrap it in sum_rows/count_rows before '{step.op}'.")
+            if step.op in {"subtract", "add"}:
+                l_unit = step_units.get(lref)
+                r_unit = step_units.get(rref)
+                if l_unit and r_unit and l_unit != r_unit:
+                    errors.append(
+                        f"UNIT_MISMATCH_ERROR: Step '{step.step_id}' cannot '{step.op}' {l_unit} ('{lref}') with {r_unit} ('{rref}')."
+                    )
 
         defined_steps.add(step.step_id)
         step_ops[step.step_id] = step.op
+        if step.op in {"get_row_amount", "sum_rows", "reverse_duplicate_impact"}:
+            step_units[step.step_id] = "CURRENCY"
+        elif step.op == "count_rows":
+            step_units[step.step_id] = "COUNT"
+        elif step.op == "ratio_pct":
+            step_units[step.step_id] = "PCT"
+        elif step.op == "get_summary_metric":
+            step_units[step.step_id] = _summary_metric_unit(str(args.get("metric_key") or ""))
+        elif step.op in {"add", "subtract"}:
+            l_u = step_units.get(str(args.get("left_ref") or ""))
+            r_u = step_units.get(str(args.get("right_ref") or ""))
+            step_units[step.step_id] = l_u or r_u or "CURRENCY"
+        elif step.op == "pal_compute":
+            u = str(args.get("unit_kind") or "CURRENCY").upper()
+            step_units[step.step_id] = u if u in {"CURRENCY", "COUNT", "PCT"} else "CURRENCY"
+        elif step.op == "sql_query":
+            u = str(args.get("unit_kind") or "CURRENCY").upper()
+            step_units[step.step_id] = u if u in {"CURRENCY", "COUNT", "PCT"} else "CURRENCY"
 
     # Duplicate-Reversal & Sign / Adjusted-Denominator Sanity Checks
     dup_info = DuplicateDetectionEngine.detect(doc)
@@ -406,14 +560,19 @@ def execute_query_plan(
     plan: ZeroTrustQueryPlan,
     doc: FinancialDocument,
     summary: Dict[str, Any],
+    db_path: Optional[Path | str] = None,
+    policy_ctx: Optional[AuditPolicyContext] = None,
 ) -> VerifiedExecutionBundle:
-    """Execute a validated QueryPlan purely in Python Decimal."""
+    """Execute a validated QueryPlan purely in Python Decimal (plus read-only minor-unit SQL & AST PAL)."""
     row_by_uid = {(t.row_uid or t.transaction_id): t for t in doc.transactions}
     dup_info = DuplicateDetectionEngine.detect(doc)
     dedup_metrics = _compute_dedup_summary_metrics(doc, summary, dup_info)
     excess_dup_uids: Set[str] = set(dup_info.get("excess_duplicate_row_uids") or [])
+    scale_exp, scale_label = detect_document_scale(doc)
     step_values: Dict[str, Any] = {}
     step_uids: Dict[str, List[str]] = {}
+    step_units: Dict[str, str] = {}
+    step_kinds: Dict[str, SemanticKind] = {}
     metrics: List[VerifiedMetric] = []
     evidence_rows: List[Dict[str, Any]] = []
     seen_ev_uids: Set[str] = set()
@@ -624,6 +783,8 @@ def execute_query_plan(
                     uids.append(t.row_uid or t.transaction_id)
             step_values[step.step_id] = total
             step_uids[step.step_id] = uids
+            step_units[step.step_id] = "CURRENCY"
+            step_kinds[step.step_id] = "SUBSET_TOTAL"
             token = f"M{m_idx}"
             m_idx += 1
             metrics.append(VerifiedMetric(
@@ -633,6 +794,9 @@ def execute_query_plan(
                 formatted=format_money(total, doc.currency) or "0.00",
                 formula=f"SUM({', '.join(uids) or '0 rows'}) = {format_money(total, doc.currency)}",
                 source_row_uids=uids,
+                semantic_kind="SUBSET_TOTAL",
+                unit_kind="CURRENCY",
+                scale_exp=scale_exp,
             ))
 
         elif op == "count_rows":
@@ -641,6 +805,8 @@ def execute_query_plan(
             uids = [t.row_uid or t.transaction_id for t in rows]
             step_values[step.step_id] = cnt
             step_uids[step.step_id] = uids
+            step_units[step.step_id] = "COUNT"
+            step_kinds[step.step_id] = "ROW_COUNT"
             token = f"M{m_idx}"
             m_idx += 1
             metrics.append(VerifiedMetric(
@@ -650,6 +816,9 @@ def execute_query_plan(
                 formatted=str(int(cnt)),
                 formula=f"COUNT({args['step_ref']}) = {int(cnt)}",
                 source_row_uids=uids,
+                semantic_kind="ROW_COUNT",
+                unit_kind="COUNT",
+                scale_exp=0,
             ))
 
         elif op == "get_row_amount":
@@ -659,6 +828,8 @@ def execute_query_plan(
             uid = t.row_uid or t.transaction_id
             step_values[step.step_id] = amt
             step_uids[step.step_id] = [uid]
+            step_units[step.step_id] = "CURRENCY"
+            step_kinds[step.step_id] = "ROW_AMOUNT"
             token = f"M{m_idx}"
             m_idx += 1
             metrics.append(VerifiedMetric(
@@ -668,6 +839,9 @@ def execute_query_plan(
                 formatted=format_money(amt, doc.currency) or "0.00",
                 formula=f"ROW({uid}: {t.description}) = {format_money(amt, doc.currency)}",
                 source_row_uids=[uid],
+                semantic_kind="ROW_AMOUNT",
+                unit_kind="CURRENCY",
+                scale_exp=scale_exp,
             ))
 
         elif op == "get_summary_metric":
@@ -679,9 +853,13 @@ def execute_query_plan(
                 raw_v = format_money(doc.reported_total_debits, doc.currency)
             elif raw_v is None and key in dedup_metrics:
                 raw_v = dedup_metrics.get(key)
+            sk = _summary_semantic_kind(key)
+            uk = _summary_metric_unit(key)
             if raw_v is None:
                 step_values[step.step_id] = None
                 step_uids[step.step_id] = []
+                step_units[step.step_id] = uk
+                step_kinds[step.step_id] = sk
                 token = f"M{m_idx}"
                 m_idx += 1
                 metrics.append(VerifiedMetric(
@@ -691,11 +869,16 @@ def execute_query_plan(
                     formatted="N/A",
                     formula=f"SUMMARY.{key} = N/A",
                     source_row_uids=[],
+                    semantic_kind=sk,
+                    unit_kind=uk,
+                    scale_exp=scale_exp if uk == "CURRENCY" else 0,
                 ))
             else:
                 val = Decimal(str(raw_v))
                 step_values[step.step_id] = val
                 step_uids[step.step_id] = []
+                step_units[step.step_id] = uk
+                step_kinds[step.step_id] = sk
                 token = f"M{m_idx}"
                 m_idx += 1
                 metrics.append(VerifiedMetric(
@@ -705,6 +888,9 @@ def execute_query_plan(
                     formatted=str(raw_v),
                     formula=f"SUMMARY.{key} = {raw_v}",
                     source_row_uids=[],
+                    semantic_kind=sk,
+                    unit_kind=uk,
+                    scale_exp=scale_exp if uk == "CURRENCY" else 0,
                 ))
 
         elif op in {"subtract", "add"}:
@@ -719,20 +905,52 @@ def execute_query_plan(
 
             l_val: Decimal = _to_dec(step_values.get(args["left_ref"]))
             r_val: Decimal = _to_dec(step_values.get(args["right_ref"]))
+            res_unit = step_units.get(args["left_ref"]) or step_units.get(args["right_ref"]) or "CURRENCY"
+            l_kind = step_kinds.get(args["left_ref"])
+            r_kind = step_kinds.get(args["right_ref"])
+            if res_unit == "COUNT":
+                res_sk: SemanticKind = "COUNT_DELTA"
+            elif op == "subtract" and (l_kind == "FOOTING_VARIANCE" or r_kind == "FOOTING_VARIANCE" or "reported_" in str(args.get("left_ref")) or "reported_" in str(args.get("right_ref"))):
+                res_sk = "FOOTING_VARIANCE"
+            else:
+                # Check if either side came from a reported_* summary step
+                l_step_obj = next((s for s in plan.steps if s.step_id == args["left_ref"]), None)
+                r_step_obj = next((s for s in plan.steps if s.step_id == args["right_ref"]), None)
+                touches_reported = any(
+                    s is not None and s.op == "get_summary_metric" and str((s.args or {}).get("metric_key") or "").startswith("reported_")
+                    for s in (l_step_obj, r_step_obj)
+                )
+                res_sk = "FOOTING_VARIANCE" if (op == "subtract" and touches_reported) else "DELTA_METRIC"
+
             res = (l_val - r_val) if op == "subtract" else (l_val + r_val)
             uids = list(dict.fromkeys(step_uids.get(args["left_ref"], []) + step_uids.get(args["right_ref"], [])))
             step_values[step.step_id] = res
             step_uids[step.step_id] = uids
+            step_units[step.step_id] = res_unit
+            step_kinds[step.step_id] = res_sk
             sym = "-" if op == "subtract" else "+"
             token = f"M{m_idx}"
             m_idx += 1
+            if res_unit == "COUNT":
+                fmt_l = str(int(l_val)) if l_val == int(l_val) else str(l_val)
+                fmt_r = str(int(r_val)) if r_val == int(r_val) else str(r_val)
+                fmt_res = str(int(res)) if res == int(res) else str(res)
+                val_str = fmt_res
+            else:
+                fmt_l = format_money(l_val, doc.currency) or "0.00"
+                fmt_r = format_money(r_val, doc.currency) or "0.00"
+                fmt_res = format_money(res, doc.currency) or "0.00"
+                val_str = str(res.quantize(Q2, rounding=ROUND_HALF_UP))
             metrics.append(VerifiedMetric(
                 token=token,
                 step_id=step.step_id,
-                value=str(res.quantize(Q2, rounding=ROUND_HALF_UP)),
-                formatted=format_money(res, doc.currency) or "0.00",
-                formula=f"{format_money(l_val, doc.currency)} {sym} {format_money(r_val, doc.currency)} = {format_money(res, doc.currency)}",
+                value=val_str,
+                formatted=fmt_res,
+                formula=f"{fmt_l} {sym} {fmt_r} = {fmt_res}",
                 source_row_uids=uids,
+                semantic_kind=res_sk,
+                unit_kind=res_unit,
+                scale_exp=scale_exp if res_unit == "CURRENCY" else 0,
             ))
 
         elif op == "ratio_pct":
@@ -751,6 +969,8 @@ def execute_query_plan(
             uids = list(dict.fromkeys(step_uids.get(args["numerator_ref"], []) + step_uids.get(args["denominator_ref"], [])))
             step_values[step.step_id] = pct
             step_uids[step.step_id] = uids
+            step_units[step.step_id] = "PCT"
+            step_kinds[step.step_id] = "RATIO_PCT"
             token = f"M{m_idx}"
             m_idx += 1
             metrics.append(VerifiedMetric(
@@ -760,6 +980,9 @@ def execute_query_plan(
                 formatted=f"{pct}%",
                 formula=f"({format_money(num, doc.currency)} / {format_money(den, doc.currency)}) * 100 = {pct}%",
                 source_row_uids=uids,
+                semantic_kind="RATIO_PCT",
+                unit_kind="PCT",
+                scale_exp=0,
             ))
 
         elif op == "group_sum":
@@ -793,6 +1016,106 @@ def execute_query_plan(
             step_values[step.step_id] = matches
             step_uids[step.step_id] = [t.row_uid or t.transaction_id for t in matches]
 
+        elif op == "sql_query":
+            sql_text = str(args.get("sql") or "")
+            u_kind = str(args.get("unit_kind") or "CURRENCY").upper()
+            sql_params = args.get("params")
+            rows_out = execute_readonly_sql(db_path, sql_text, params=sql_params) if db_path else []
+            val_dec: Optional[Decimal] = None
+            if rows_out:
+                first_row = rows_out[0]
+                for k, v in first_row.items():
+                    if v is None:
+                        continue
+                    if str(k).endswith("_minor") and isinstance(v, (int, float)):
+                        val_dec = minor_to_decimal(int(v), doc.currency)
+                        break
+                    if isinstance(v, (int, float)):
+                        val_dec = Decimal(str(v))
+                        break
+            if val_dec is None:
+                val_dec = Decimal("0") if u_kind == "COUNT" else Decimal("0.00")
+            step_values[step.step_id] = val_dec
+            step_uids[step.step_id] = []
+            step_units[step.step_id] = u_kind if u_kind in {"CURRENCY", "COUNT", "PCT"} else "CURRENCY"
+            sk_sql: SemanticKind = "ROW_COUNT" if u_kind == "COUNT" else "SUBSET_TOTAL"
+            step_kinds[step.step_id] = sk_sql
+            token = f"M{m_idx}"
+            m_idx += 1
+            fmt_sql = str(int(val_dec)) if u_kind == "COUNT" else (format_money(val_dec, doc.currency) or str(val_dec))
+            metrics.append(VerifiedMetric(
+                token=token,
+                step_id=step.step_id,
+                value=fmt_sql if u_kind == "COUNT" else str(val_dec.quantize(Q2, rounding=ROUND_HALF_UP)),
+                formatted=fmt_sql,
+                formula=f"SQL_RO({sql_text[:70]}...) = {fmt_sql}",
+                source_row_uids=[],
+                semantic_kind=sk_sql,
+                unit_kind=step_units[step.step_id],
+                scale_exp=scale_exp if step_units[step.step_id] == "CURRENCY" else 0,
+            ))
+
+        elif op == "pal_compute":
+            code_text = str(args.get("code") or "")
+            u_kind = str(args.get("unit_kind") or "CURRENCY").upper()
+            ref_id = args.get("step_ref")
+            raw_src = step_values.get(ref_id) if ref_id else None
+            src_rows = raw_src if isinstance(raw_src, list) else doc.transactions
+            row_dicts = [
+                {
+                    "row_uid": t.row_uid or t.transaction_id,
+                    "sl_no": t.sl_no,
+                    "section": t.section,
+                    "date": t.date,
+                    "description": t.description,
+                    "debit": t.debit or Decimal("0.00"),
+                    "credit": t.credit or Decimal("0.00"),
+                    "amount": _row_numeric_amount(t),
+                    "is_blank_amount": t.is_blank_amount,
+                    "is_subtotal_row": t.is_subtotal_row,
+                }
+                if hasattr(t, "transaction_id")
+                else dict(t)
+                for t in (src_rows or [])
+            ]
+            pal_steps = {
+                k: v for k, v in step_values.items() if isinstance(v, (Decimal, int))
+            }
+            pal_out = execute_pal_code(code_text, rows=row_dicts, policy_ctx=policy_ctx, extra_vars={"STEPS": pal_steps})
+            raw_res = pal_out.get("result")
+            if isinstance(raw_res, FinancialQuantity):
+                val_dec = raw_res.value
+                u_kind = "COUNT" if raw_res.kind == "COUNT" else ("PCT" if raw_res.kind == "PERCENT" else "CURRENCY")
+            elif isinstance(raw_res, Decimal):
+                val_dec = raw_res
+            elif isinstance(raw_res, int) and not isinstance(raw_res, bool):
+                val_dec = Decimal(raw_res)
+            else:
+                val_dec = Decimal("0.00")
+            uids = [r.get("row_uid", "") for r in row_dicts if r.get("row_uid")]
+            step_values[step.step_id] = val_dec
+            step_uids[step.step_id] = uids
+            step_units[step.step_id] = u_kind if u_kind in {"CURRENCY", "COUNT", "PCT"} else "CURRENCY"
+            step_kinds[step.step_id] = "POLICY_COMPUTED"
+            token = f"M{m_idx}"
+            m_idx += 1
+            fmt_pal = (
+                str(int(val_dec))
+                if step_units[step.step_id] == "COUNT" and val_dec == int(val_dec)
+                else (f"{val_dec.quantize(Q2, rounding=ROUND_HALF_UP)}%" if step_units[step.step_id] == "PCT" else (format_money(val_dec, doc.currency) or str(val_dec)))
+            )
+            metrics.append(VerifiedMetric(
+                token=token,
+                step_id=step.step_id,
+                value=str(int(val_dec)) if step_units[step.step_id] == "COUNT" and val_dec == int(val_dec) else str(val_dec.quantize(Q2, rounding=ROUND_HALF_UP)),
+                formatted=fmt_pal,
+                formula=f"PAL({args.get('label') or step.step_id}) = {fmt_pal}",
+                source_row_uids=uids,
+                semantic_kind="POLICY_COMPUTED",
+                unit_kind=step_units[step.step_id],
+                scale_exp=scale_exp if step_units[step.step_id] == "CURRENCY" else 0,
+            ))
+
     return VerifiedExecutionBundle(
         document_id=doc.document_id,
         document_profile=doc.document_profile.value,
@@ -802,6 +1125,8 @@ def execute_query_plan(
         metrics=metrics,
         evidence_rows=evidence_rows,
         source_row_uids=list(seen_ev_uids),
+        policy_parameters=[p.model_dump() for p in (policy_ctx.parameters if policy_ctx else [])],
+        document_scale_label=scale_label,
     )
 
 
@@ -860,7 +1185,10 @@ def resolve_placeholders(
 
 
 def _norm_num_str(s: str) -> Optional[Decimal]:
-    cleaned = re.sub(r"[₹$€£,%\s]", "", s or "")
+    raw = (s or "").replace("%", "").strip()
+    if not raw:
+        return None
+    cleaned, _ = normalize_numeric_string(raw)
     if not cleaned:
         return None
     try:
@@ -1014,7 +1342,123 @@ def verify_generated_prose(
         if "closing bank balance is" in low or "reconciles to the closing bank balance" in low:
             errors.append("Verdict contradiction: INCOME_EXPENDITURE document has no closing bank balance.")
 
+    # 5. Semantic Unit-Phrase Guard (prevents COUNT / COUNT_DELTA from being called a currency discrepancy)
+    currency_vals: Set[Decimal] = set()
+    count_metrics: List[VerifiedMetric] = []
+    for m in bundle.metrics:
+        nv = _norm_num_str(m.value)
+        if nv is None:
+            continue
+        if m.semantic_kind in {"ROW_COUNT", "COUNT_DELTA"} or m.unit_kind == "COUNT":
+            count_metrics.append(m)
+        else:
+            currency_vals.add(abs(nv))
+            currency_vals.add(nv)
+
+    for cm in count_metrics:
+        nv = _norm_num_str(cm.value)
+        if nv is None or nv in currency_vals or abs(nv) in currency_vals:
+            continue
+        val_tok = re.escape(cm.formatted)
+        # Flag if count/count-delta appears immediately next to currency or footing variance labels
+        bad_ctx = re.compile(
+            rf"(?:discrepancy|variance|shortfall|misstatement|footing)\s+(?:of\s+)?{val_tok}\b|"
+            rf"\b{val_tok}(?:\.00)?\s*(?:million\s+)?(?:eur|usd|inr|gbp|million|rupees|dollars|euros)\b",
+            flags=re.IGNORECASE,
+        )
+        if bad_ctx.search(prose):
+            errors.append(
+                f"SEMANTIC_UNIT_MISMATCH: Metric {cm.token} ({cm.formatted}) has semantic_kind='{cm.semantic_kind}' "
+                f"(unit='{cm.unit_kind}') and cannot be described as a currency amount or footing discrepancy."
+            )
+
     return errors
+
+
+_CLAIM_COMPATIBILITY: Dict[str, Set[str]] = {
+    "ROW_COUNT": {"ROW_COUNT"},
+    "COUNT_DELTA": {"COUNT_DELTA", "ROW_COUNT"},
+    "RATIO_PCT": {"RATIO_PCT"},
+    "FOOTING_VARIANCE": {"FOOTING_VARIANCE", "DELTA_METRIC"},
+    "SUBSET_TOTAL": {"SUBSET_TOTAL", "BALANCE_TOTAL"},
+    "ROW_AMOUNT": {"ROW_AMOUNT", "SUBSET_TOTAL", "BALANCE_TOTAL"},
+    "BALANCE_TOTAL": {"BALANCE_TOTAL", "SUBSET_TOTAL"},
+    "NET_MOVEMENT": {"NET_MOVEMENT", "BALANCE_TOTAL", "DELTA_METRIC"},
+    "DELTA_METRIC": {"DELTA_METRIC", "FOOTING_VARIANCE", "NET_MOVEMENT"},
+    "POLICY_COMPUTED": {"POLICY_COMPUTED", "BALANCE_TOTAL", "SUBSET_TOTAL", "RATIO_PCT", "ROW_COUNT", "DELTA_METRIC"},
+}
+
+
+def validate_audit_claims(
+    claims_resp: AuditClaimsResponse,
+    bundle: VerifiedExecutionBundle,
+    doc: FinancialDocument,
+    summary: Dict[str, Any],
+    audit_run: Optional[Dict[str, Any]] = None,
+    findings: Optional[List[Dict[str, Any]]] = None,
+    question: str = "",
+) -> List[str]:
+    """Deterministic Semantic Compatibility Gate for structured AuditClaim outputs."""
+    errors: List[str] = []
+    by_token = {m.token: m for m in bundle.metrics}
+    if not claims_resp.claims:
+        errors.append("EMPTY_AUDIT_CLAIMS: Stage 3 emitted zero AuditClaim objects.")
+        return errors
+
+    for idx, cl in enumerate(claims_resp.claims, start=1):
+        m = by_token.get(cl.metric_token)
+        if m is None:
+            errors.append(f"Claim #{idx}: unknown metric_token '{cl.metric_token}'.")
+            continue
+        allowed_cats = _CLAIM_COMPATIBILITY.get(m.semantic_kind, {m.semantic_kind})
+        if cl.claim_category not in allowed_cats:
+            errors.append(
+                f"SEMANTIC_CLAIM_MISMATCH: Claim #{idx} binds {cl.metric_token} "
+                f"(semantic_kind={m.semantic_kind}) to incompatible claim_category='{cl.claim_category}'."
+            )
+        stmt_errs = verify_generated_prose(
+            cl.statement,
+            bundle,
+            doc,
+            summary,
+            audit_run=audit_run,
+            findings=findings,
+            question=question,
+        )
+        errors.extend(f"Claim #{idx}: {e}" for e in stmt_errs)
+
+    if claims_resp.conclusion:
+        conc_errs = verify_generated_prose(
+            claims_resp.conclusion,
+            bundle,
+            doc,
+            summary,
+            audit_run=audit_run,
+            findings=findings,
+            question=question,
+        )
+        errors.extend(f"Conclusion: {e}" for e in conc_errs)
+
+    return errors
+
+
+def render_verified_claims_markdown(
+    claims_resp: AuditClaimsResponse,
+    bundle: VerifiedExecutionBundle,
+) -> str:
+    """Render semantically validated AuditClaim objects anchored to their true metric formulas."""
+    by_token = {m.token: m for m in bundle.metrics}
+    lines: List[str] = ["### Verified Audit Claims"]
+    for cl in claims_resp.claims:
+        m = by_token.get(cl.metric_token)
+        if m is None:
+            continue
+        lines.append(
+            f"- **[{cl.claim_category} · `{m.token}` = {m.formatted}]** {cl.statement.strip()} *(Formula: `{m.formula}`)*"
+        )
+    if claims_resp.conclusion.strip():
+        lines.append(f"\n**Conclusion:** {claims_resp.conclusion.strip()}")
+    return "\n".join(lines)
 
 
 def render_markdown_from_bundle(
@@ -1040,15 +1484,25 @@ def render_markdown_from_bundle(
         lines.append("")
         lines.append(f"**False-Premise Notice:** {' '.join(bundle.false_premise_notes)}")
 
+    if bundle.policy_parameters:
+        lines.append("")
+        lines.append("### Bound Policy Parameters")
+        lines.append("| Key | Value | Unit | Source Quote |")
+        lines.append("| --- | ---: | --- | --- |")
+        for p in bundle.policy_parameters:
+            u_str = f"{p.get('currency')} ({p.get('scale_exp')})" if p.get("kind") == "CURRENCY" and p.get("currency") not in (None, "NONE") else str(p.get("kind") or "")
+            note = f" *({p.get('scale_note')})*" if p.get("scale_note") else ""
+            lines.append(f"| `{p.get('key')}` | **{p.get('value')}** | {u_str} | {p.get('source_quote')}{note} |")
+
     if bundle.metrics:
         lines.append("")
         lines.append("### Verified Computations")
-        lines.append("| Token | Step | Formula | Verified Value |")
-        lines.append("| --- | --- | --- | ---: |")
+        lines.append("| Token | Step | Kind | Formula | Verified Value |")
+        lines.append("| --- | --- | --- | --- | ---: |")
         for m in bundle.metrics:
             formula_clean = m.formula.replace("|", "/")
             fmt_val = "N/A" if (m.formatted is None or str(m.formatted).strip() in {"", "None"}) else str(m.formatted)
-            lines.append(f"| `{m.token}` | `{m.step_id}` | {formula_clean} | **{fmt_val}** |")
+            lines.append(f"| `{m.token}` | `{m.step_id}` | `{m.semantic_kind}` | {formula_clean} | **{fmt_val}** |")
 
     if bundle.evidence_rows:
         lines.append("")
@@ -1179,6 +1633,7 @@ class ZeroTrustQAPipeline:
         summary: Dict[str, Any],
         findings: List[Dict[str, Any]],
         repair_error: Optional[str] = None,
+        policy_ctx: Optional[AuditPolicyContext] = None,
     ) -> Optional[ZeroTrustQueryPlan]:
         if self.llm_callable is None:
             return None
@@ -1195,7 +1650,12 @@ class ZeroTrustQAPipeline:
             "For reversed closing balance after duplicate removal, ALWAYS use get_summary_metric('adjusted_closing_balance_after_duplicate_reversal') "
             "or op='reverse_duplicate_impact' (reversing a duplicate DEBIT adds cash; reversing a duplicate CREDIT subtracts cash). "
             "For post-deduplication debit/credit ratios, ALWAYS use get_summary_metric('adjusted_total_debits') or get_summary_metric('adjusted_total_credits') as denominator. "
-            "NEVER stop at select_rows alone—always chain sum_rows/count_rows/subtract/add/ratio_pct/get_summary_metric. "
+            "NEVER stop at select_rows alone—always chain sum_rows/count_rows/subtract/add/ratio_pct/get_summary_metric/pal_compute. "
+            "Use ONLY exact 'section' values that appear in LINE_ITEMS (e.g. SCHEDULE, LINE_ITEM, INCOME, EXPENDITURE, DEBIT, CREDIT), or omit 'section' when summing all items. "
+            "CRITICAL FOR POLICY_PARAMETERS: NEVER pass policy keys (like margin_pct, sanctioned_limit, drawn_balance, ctr_threshold, max_debtor_age_days) to get_summary_metric! "
+            "Instead, whenever POLICY_PARAMETERS are present and you need margin/haircut, capping, or threshold comparisons, use op='pal_compute' with args={'step_ref': '<select_rows_step>', 'code': '<pure-Decimal Python assigning result=...>', 'label': '...'}. "
+            "Inside `pal_compute` code: use `Decimal(...)`, `PARAMS['key']`, `ROWS` (list of dicts with `r['amount']`), and `STEPS['step_id']` (Decimal outputs of earlier steps). Never use floats or imports. "
+            "Example PAL step: {\"step_id\":\"s3\",\"op\":\"pal_compute\",\"args\":{\"step_ref\":\"s1\",\"label\":\"Effective DP\",\"code\":\"elig=sum((r['amount'] for r in ROWS if r['amount']), Decimal('0.00'))\\nresult=min(elig*(Decimal('1')-PARAMS['margin_pct']/Decimal('100')), PARAMS['sanctioned_limit'])\"}}. "
             "Example steps: "
             "[{\"step_id\":\"s1\",\"op\":\"select_rows\",\"args\":{\"section\":\"EXPENDITURE\",\"include_subtotals\":false}},"
             "{\"step_id\":\"s2\",\"op\":\"sum_rows\",\"args\":{\"step_ref\":\"s1\"}},"
@@ -1225,6 +1685,7 @@ class ZeroTrustQAPipeline:
         user_p = (
             f"QUESTION: {question}\n"
             f"DOCUMENT_METADATA: {json.dumps(doc_metadata)}\n"
+            f"POLICY_PARAMETERS: {json.dumps([p.model_dump() for p in (policy_ctx.parameters if policy_ctx else [])])}\n"
             f"FINANCIAL_SUMMARY: {json.dumps(generic_summary)}\n"
             f"SUMMARY_KEYS: {sorted(ALLOWED_SUMMARY_KEYS)}\n"
             f"AUDIT_FINDINGS: {json.dumps(compact_findings)}\n"
@@ -1250,10 +1711,43 @@ class ZeroTrustQAPipeline:
         findings = self.audit_repo.get_current_findings(document_id)
         run_id = audit_run.get("audit_run_id")
 
+        gate_errors = check_extraction_gate(doc, findings)
+        if gate_errors:
+            bundle = VerifiedExecutionBundle(
+                document_id=doc.document_id,
+                document_profile=doc.document_profile.value,
+                feasibility="NOT_IN_EVIDENCE",
+                missing_evidence=gate_errors,
+            )
+            plan = ZeroTrustQueryPlan(feasibility="NOT_IN_EVIDENCE", missing_evidence=gate_errors)
+            answer_text = build_deterministic_fallback_report(bundle, findings)
+            self.audit_repo.log_qa_audit(
+                qa_id=qa_id,
+                run_id=run_id,
+                document_id=document_id,
+                question=question,
+                planner_json=plan.model_dump(mode="json"),
+                execution_bundle_json=bundle.model_dump(mode="json"),
+                verifier_status="NOT_IN_EVIDENCE",
+                verifier_errors=gate_errors,
+                model_name=self.model_name,
+            )
+            return {
+                "qa_id": qa_id,
+                "verifier_status": "NOT_IN_EVIDENCE",
+                "verifier_errors": gate_errors,
+                "answer": answer_text,
+                "execution_bundle": bundle.model_dump(mode="json"),
+                "planner": plan.model_dump(mode="json"),
+            }
+
+        # Stage 0.5: Typed Policy-Context Extraction
+        policy_ctx = extract_policy_context(question, doc, llm_callable=None)
+
         # Stage 1: Plan
         plan: Optional[ZeroTrustQueryPlan] = None
         try:
-            plan = self._plan_with_llm(question, doc, summary, findings)
+            plan = self._plan_with_llm(question, doc, summary, findings, policy_ctx=policy_ctx)
         except Exception:
             plan = None
         if plan is None:
@@ -1263,7 +1757,7 @@ class ZeroTrustQAPipeline:
         val_errors = validate_query_plan(plan, doc, summary, question=question)
         if val_errors and self.llm_callable is not None:
             try:
-                repaired = self._plan_with_llm(question, doc, summary, findings, repair_error="; ".join(val_errors))
+                repaired = self._plan_with_llm(question, doc, summary, findings, repair_error="; ".join(val_errors), policy_ctx=policy_ctx)
                 if repaired is not None:
                     plan = repaired
                     val_errors = validate_query_plan(plan, doc, summary, question=question)
@@ -1276,6 +1770,8 @@ class ZeroTrustQAPipeline:
                 document_profile=doc.document_profile.value,
                 feasibility="NOT_IN_EVIDENCE" if plan.feasibility == "NOT_IN_EVIDENCE" else "ANSWERABLE",
                 missing_evidence=val_errors,
+                policy_parameters=[p.model_dump() for p in policy_ctx.parameters],
+                document_scale_label=policy_ctx.document_scale_label,
             )
             answer_text = build_deterministic_fallback_report(bundle, findings)
             self.audit_repo.log_qa_audit(
@@ -1298,7 +1794,7 @@ class ZeroTrustQAPipeline:
                 "planner": plan.model_dump(mode="json"),
             }
 
-        bundle = execute_query_plan(plan, doc, summary)
+        bundle = execute_query_plan(plan, doc, summary, db_path=self.db.db_path, policy_ctx=policy_ctx)
 
         if bundle.feasibility == "NOT_IN_EVIDENCE":
             answer_text = build_deterministic_fallback_report(bundle, findings)
@@ -1369,21 +1865,49 @@ class ZeroTrustQAPipeline:
                 f"{synth_usr}\nPREVIOUS_VERIFICATION_ERRORS (FIX IMMEDIATELY): {ver_errors}"
             )
             raw_prose, finish_reason = self._unpack_llm_response(self.llm_callable(synth_sys, prompt_txt, None))
-            resolved_prose, res_errs = resolve_placeholders(raw_prose, bundle, doc, summary)
-            ver_errors = res_errs + verify_generated_prose(
-                resolved_prose,
-                bundle,
-                doc,
-                summary,
-                audit_run=audit_run,
-                findings=findings,
-                finish_reason=finish_reason,
-                question=question,
-            )
-            if not ver_errors and resolved_prose.strip():
-                final_prose = resolved_prose.strip()
-                ver_status = "VERIFIED_PASS" if attempt == 0 else "REPAIRED_PASS"
-                break
+            # Support structured AuditClaimsResponse JSON if emitted by Stage 3
+            s_j, e_j = raw_prose.find("{"), raw_prose.rfind("}")
+            parsed_claims: Optional[AuditClaimsResponse] = None
+            if raw_prose.lstrip().startswith("{") and s_j != -1 and e_j > s_j:
+                try:
+                    parsed_claims = AuditClaimsResponse.model_validate_json(raw_prose[s_j : e_j + 1])
+                except Exception:
+                    parsed_claims = None
+
+            if parsed_claims is not None:
+                ver_errors = validate_audit_claims(
+                    parsed_claims,
+                    bundle,
+                    doc,
+                    summary,
+                    audit_run=audit_run,
+                    findings=findings,
+                    question=question,
+                )
+                if not ver_errors:
+                    final_prose = (
+                        render_markdown_from_bundle(bundle, findings, audit_run=audit_run, currency=doc.currency)
+                        + "\n\n"
+                        + render_verified_claims_markdown(parsed_claims, bundle)
+                    )
+                    ver_status = "VERIFIED_PASS" if attempt == 0 else "REPAIRED_PASS"
+                    break
+            else:
+                resolved_prose, res_errs = resolve_placeholders(raw_prose, bundle, doc, summary)
+                ver_errors = res_errs + verify_generated_prose(
+                    resolved_prose,
+                    bundle,
+                    doc,
+                    summary,
+                    audit_run=audit_run,
+                    findings=findings,
+                    finish_reason=finish_reason,
+                    question=question,
+                )
+                if not ver_errors and resolved_prose.strip():
+                    final_prose = resolved_prose.strip()
+                    ver_status = "VERIFIED_PASS" if attempt == 0 else "REPAIRED_PASS"
+                    break
         else:
             ver_status = "FALLBACK_DETERMINISTIC_ONLY"
             final_prose = build_deterministic_fallback_report(bundle, findings)
@@ -1431,10 +1955,40 @@ class ZeroTrustQAPipeline:
         findings = self.audit_repo.get_current_findings(document_id)
         run_id = audit_run.get("audit_run_id")
 
+        gate_errors = check_extraction_gate(doc, findings)
+        if gate_errors:
+            bundle = VerifiedExecutionBundle(
+                document_id=doc.document_id,
+                document_profile=doc.document_profile.value,
+                feasibility="NOT_IN_EVIDENCE",
+                missing_evidence=gate_errors,
+            )
+            plan = ZeroTrustQueryPlan(feasibility="NOT_IN_EVIDENCE", missing_evidence=gate_errors)
+            answer_text = build_deterministic_fallback_report(bundle, findings)
+            self.audit_repo.log_qa_audit(
+                qa_id=qa_id, run_id=run_id, document_id=document_id, question=question,
+                planner_json=plan.model_dump(mode="json"),
+                execution_bundle_json=bundle.model_dump(mode="json"),
+                verifier_status="NOT_IN_EVIDENCE",
+                verifier_errors=gate_errors,
+                model_name=self.model_name,
+            )
+            yield {"event": "delta", "data": {"delta": answer_text}}
+            yield {"event": "done", "data": {
+                "qa_id": qa_id, "document_id": document_id,
+                "verifier_status": "NOT_IN_EVIDENCE", "verifier_errors": gate_errors,
+                "answer": answer_text,
+                "execution_bundle": bundle.model_dump(mode="json"),
+                "planner": plan.model_dump(mode="json"),
+            }}
+            return
+
+        policy_ctx = extract_policy_context(question, doc, llm_callable=None)
+
         yield {"event": "status", "data": {"message": "Planning deterministic query..."}}
         plan: Optional[ZeroTrustQueryPlan] = None
         try:
-            plan = self._plan_with_llm(question, doc, summary, findings)
+            plan = self._plan_with_llm(question, doc, summary, findings, policy_ctx=policy_ctx)
         except Exception:
             plan = None
         if plan is None:
@@ -1443,7 +1997,7 @@ class ZeroTrustQAPipeline:
         val_errors = validate_query_plan(plan, doc, summary, question=question)
         if val_errors and self.llm_callable is not None:
             try:
-                repaired = self._plan_with_llm(question, doc, summary, findings, repair_error="; ".join(val_errors))
+                repaired = self._plan_with_llm(question, doc, summary, findings, repair_error="; ".join(val_errors), policy_ctx=policy_ctx)
                 if repaired is not None:
                     plan = repaired
                     val_errors = validate_query_plan(plan, doc, summary, question=question)
@@ -1482,7 +2036,7 @@ class ZeroTrustQAPipeline:
             }}
             return
 
-        bundle = execute_query_plan(plan, doc, summary)
+        bundle = execute_query_plan(plan, doc, summary, db_path=self.db.db_path, policy_ctx=policy_ctx)
         if bundle.feasibility == "NOT_IN_EVIDENCE" or stream_callable is None:
             v_stat = "NOT_IN_EVIDENCE" if bundle.feasibility == "NOT_IN_EVIDENCE" else "FALLBACK_DETERMINISTIC_ONLY"
             answer_text = build_deterministic_fallback_report(bundle, findings)

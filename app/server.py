@@ -178,6 +178,23 @@ class TaxonomyAnalyzeRequest(BaseModel):
     use_llm: bool = True
 
 
+class ApproveExtractionRow(BaseModel):
+    row_uid: str
+    description: Optional[str] = None
+    amount: Optional[str] = None
+    debit: Optional[str] = None
+    credit: Optional[str] = None
+    is_blank_amount: bool = False
+
+
+class ApproveExtractionRequest(BaseModel):
+    currency: Optional[str] = None
+    reported_total_debits: Optional[str] = None
+    reported_total_credits: Optional[str] = None
+    reported_closing_balance: Optional[str] = None
+    transactions: List[ApproveExtractionRow] = Field(default_factory=list)
+
+
 def _safe_child_path(base_dir: Path, filename: str) -> Path:
     resolved_base = base_dir.resolve()
     candidate = (resolved_base / filename).resolve()
@@ -311,6 +328,116 @@ def create_app(
             return pipeline.report_builder.build_report(document_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @application.get("/api/documents/{document_id}/review")
+    def review_document_extraction(document_id: str) -> Dict[str, Any]:
+        doc = pipeline.doc_repo.get_document(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Document '{document_id}' not found.")
+        run = pipeline.audit_repo.get_current_audit_run(document_id) or {}
+        rows = [
+            {
+                "row_uid": t.row_uid or t.transaction_id,
+                "sl_no": t.sl_no,
+                "section": t.section,
+                "date": t.date,
+                "description": t.description,
+                "amount": str(t.amount) if t.amount is not None else None,
+                "debit": str(t.debit) if t.debit is not None else None,
+                "credit": str(t.credit) if t.credit is not None else None,
+                "is_blank_amount": t.is_blank_amount,
+                "raw_amount_text": t.raw_amount_text,
+                "source_bbox": t.source_bbox,
+                "normalization_warnings": t.normalization_warnings,
+            }
+            for t in doc.transactions
+        ]
+        return {
+            "document_id": doc.document_id,
+            "version": doc.version,
+            "processing_status": doc.processing_status.value,
+            "extraction_status": doc.extraction_status.value,
+            "data_quality_status": doc.data_quality_status.value,
+            "currency": doc.currency,
+            "reported_total_debits": str(doc.reported_total_debits) if doc.reported_total_debits is not None else None,
+            "reported_total_credits": str(doc.reported_total_credits) if doc.reported_total_credits is not None else None,
+            "reported_closing_balance": str(doc.reported_closing_balance) if doc.reported_closing_balance is not None else None,
+            "validation_issues": run.get("validation_issues", []),
+            "transactions": rows,
+        }
+
+    @application.post("/api/documents/{document_id}/approve-extraction")
+    def approve_document_extraction(document_id: str, req: ApproveExtractionRequest) -> Dict[str, Any]:
+        from ingestion.document_ingestion import DocumentIngestionService
+        from schemas.normalizer import normalize_amount
+
+        doc = pipeline.doc_repo.get_document(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Document '{document_id}' not found.")
+
+        edits_by_uid = {r.row_uid: r for r in req.transactions}
+        updated_txns: List[Dict[str, Any]] = []
+        for t in doc.transactions:
+            uid = t.row_uid or t.transaction_id
+            td = t.model_dump(mode="json")
+            ed = edits_by_uid.get(uid)
+            if ed is not None:
+                if ed.description is not None:
+                    td["description"] = ed.description
+                td["is_blank_amount"] = bool(ed.is_blank_amount)
+                if ed.is_blank_amount:
+                    td["amount"] = None
+                    td["debit"] = None
+                    td["credit"] = None
+                    td["raw_amount_text"] = None
+                else:
+                    if ed.amount is not None:
+                        norm = normalize_amount(ed.amount)
+                        td["amount"] = str(norm.value) if norm.value is not None else None
+                        td["raw_amount_text"] = ed.amount
+                        if td.get("section") in {"SCHEDULE", "LINE_ITEM", "EXPENDITURE", "DEBIT", "OTHER"}:
+                            td["debit"] = td["amount"]
+                    if ed.debit is not None:
+                        nd = normalize_amount(ed.debit)
+                        td["debit"] = str(nd.value) if nd.value is not None else None
+                    if ed.credit is not None:
+                        nc = normalize_amount(ed.credit)
+                        td["credit"] = str(nc.value) if nc.value is not None else None
+                td["normalization_warnings"] = []
+                td["extraction_confidence"] = 1.0
+                td["extraction_method"] = f"{t.extraction_method}:hitl_approved"
+            updated_txns.append(td)
+
+        def _norm_opt(val: Optional[str]) -> Optional[str]:
+            if val is None or str(val).strip() == "":
+                return None
+            n = normalize_amount(val)
+            return str(n.value) if n.value is not None else None
+
+        new_payload = {
+            "document_id": doc.document_id,
+            "statement_id": doc.statement_id,
+            "document_type": doc.document_type,
+            "document_profile": doc.document_profile.value,
+            "account_reference": doc.account_reference,
+            "currency": (req.currency or doc.currency or "INR").strip().upper(),
+            "statement_period": doc.statement_period,
+            "opening_balance": str(doc.opening_balance) if doc.opening_balance is not None else None,
+            "reported_closing_balance": _norm_opt(req.reported_closing_balance) or (str(doc.reported_closing_balance) if doc.reported_closing_balance is not None else None),
+            "reported_total_debits": _norm_opt(req.reported_total_debits) or (str(doc.reported_total_debits) if doc.reported_total_debits is not None else None),
+            "reported_total_credits": _norm_opt(req.reported_total_credits) or (str(doc.reported_total_credits) if doc.reported_total_credits is not None else None),
+            "extraction_method": f"{doc.extraction_method}:hitl_approved",
+            "source_filename": doc.source_filename,
+            "transactions": updated_txns,
+        }
+        DocumentIngestionService(db).ingest_dict(
+            raw_payload=new_payload,
+            document_id=doc.document_id,
+            extraction_method=new_payload["extraction_method"],
+            source_filename=doc.source_filename,
+            invalidation_reason="HITL inline extraction approval",
+        )
+        return pipeline.process_existing(document_id=doc.document_id)
 
     @application.get("/api/documents/{document_id}/report")
     def download_report(document_id: str) -> JSONResponse:
@@ -466,18 +593,41 @@ def create_app(
         profile: str = Form(default="BANK_STATEMENT_INTEGRITY"),
         use_llm: bool = Form(default=True),
         file: Optional[UploadFile] = File(default=None),
+        files: Optional[List[UploadFile]] = File(default=None),
     ) -> Dict[str, Any]:
-        saved_path: Optional[Path] = None
-        if file is not None and file.filename:
-            safe_name = Path(file.filename).name
+        saved_paths: List[Path] = []
+        raw_uploads = [u for u in ([file, *(files or [])]) if u is not None and u.filename]
+        seen_names = set()
+        for up in raw_uploads:
+            safe_name = Path(up.filename).name
+            if safe_name in seen_names and len(raw_uploads) > 1:
+                continue
+            seen_names.add(safe_name)
             UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-            saved_path = UPLOADS_DIR / safe_name
-            saved_path.write_bytes(await file.read())
+            dest = UPLOADS_DIR / safe_name
+            dest.write_bytes(await up.read())
+            saved_paths.append(dest)
         try:
+            if len(saved_paths) > 1:
+                stage_a = pipeline.ingest_and_process_multi(
+                    file_paths=saved_paths,
+                    document_id=document_id,
+                    profile_name=profile,
+                    comparison_document_id=compare_with or None,
+                    use_vision_ocr=True,
+                )
+                return pipeline.chat_turn(
+                    prompt=prompt,
+                    document_id=stage_a["document_id"],
+                    file_path=None,
+                    comparison_document_id=compare_with or None,
+                    profile_name=profile,
+                    use_llm=use_llm,
+                )
             return pipeline.chat_turn(
                 prompt=prompt,
                 document_id=document_id,
-                file_path=saved_path,
+                file_path=saved_paths[0] if saved_paths else None,
                 comparison_document_id=compare_with or None,
                 profile_name=profile,
                 use_llm=use_llm,
@@ -491,13 +641,21 @@ def create_app(
         document_id: Optional[str] = Form(default=None),
         use_llm: bool = Form(default=True),
         file: Optional[UploadFile] = File(default=None),
+        files: Optional[List[UploadFile]] = File(default=None),
     ) -> StreamingResponse:
-        saved_path: Optional[Path] = None
-        if file is not None and file.filename:
-            safe_name = Path(file.filename).name
+        saved_paths: List[Path] = []
+        raw_uploads = [u for u in ([file, *(files or [])]) if u is not None and u.filename]
+        seen_names = set()
+        for up in raw_uploads:
+            safe_name = Path(up.filename).name
+            if safe_name in seen_names and len(raw_uploads) > 1:
+                continue
+            seen_names.add(safe_name)
             UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-            saved_path = UPLOADS_DIR / safe_name
-            saved_path.write_bytes(await file.read())
+            dest = UPLOADS_DIR / safe_name
+            dest.write_bytes(await up.read())
+            saved_paths.append(dest)
+        saved_path: Optional[Path] = saved_paths[0] if len(saved_paths) == 1 else None
 
         def _sse(event: str, payload: Dict[str, Any]) -> str:
             return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -576,7 +734,16 @@ def create_app(
                     effective_prompt = extracted_q or "Summarize the deterministic audit findings and reconciliation status of this statement."
                     yield _sse("status", {"message": "Detected pasted financial table — ingesting into SQLite..."})
 
-                if effective_path is not None:
+                if len(saved_paths) > 1:
+                    yield _sse("status", {"message": f"Extracting & merging {len(saved_paths)} pages..."})
+                    stage_a_payload = pipeline.ingest_and_process_multi(
+                        file_paths=saved_paths,
+                        document_id=active_doc_id,
+                        use_vision_ocr=True,
+                    )
+                    active_doc_id = stage_a_payload["document_id"]
+                    yield _sse("meta", {"document_id": active_doc_id, "stage_a": stage_a_payload})
+                elif effective_path is not None:
                     yield _sse("status", {"message": f"Extracting & auditing {effective_path.name}..."})
                     stage_a_payload = pipeline.ingest_and_process(
                         file_path=effective_path,
@@ -597,7 +764,11 @@ def create_app(
 
                 if active_doc_id:
                     from querying.zero_trust_qa import (
+                        VerifiedExecutionBundle,
                         ZeroTrustQAPipeline,
+                        ZeroTrustQueryPlan,
+                        build_deterministic_fallback_report,
+                        check_extraction_gate,
                         execute_query_plan,
                         render_markdown_from_bundle,
                         validate_query_plan,
@@ -614,6 +785,45 @@ def create_app(
                     run_id = audit_run.get("audit_run_id")
                     result_status = audit_run.get("overall_audit_status", "REVIEW")
 
+                    gate_errors = check_extraction_gate(doc, findings)
+                    if gate_errors:
+                        gate_bundle = VerifiedExecutionBundle(
+                            document_id=doc.document_id,
+                            document_profile=doc.document_profile.value,
+                            feasibility="NOT_IN_EVIDENCE",
+                            missing_evidence=gate_errors,
+                        )
+                        gate_plan = ZeroTrustQueryPlan(feasibility="NOT_IN_EVIDENCE", missing_evidence=gate_errors)
+                        gate_md = build_deterministic_fallback_report(gate_bundle, findings)
+                        ZeroTrustQAPipeline(db=db).audit_repo.log_qa_audit(
+                            qa_id=f"QA-{_uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            document_id=active_doc_id,
+                            question=effective_prompt,
+                            planner_json=gate_plan.model_dump(mode="json"),
+                            execution_bundle_json=gate_bundle.model_dump(mode="json"),
+                            verifier_status="NOT_IN_EVIDENCE",
+                            verifier_errors=gate_errors,
+                            model_name="deterministic_only",
+                        )
+                        yield _sse("delta", {"delta": gate_md})
+                        yield _sse("done", {
+                            "document_id": active_doc_id,
+                            "result_status": result_status,
+                            "verification_status": "NOT_IN_EVIDENCE",
+                            "verifier_errors": gate_errors,
+                            "answer": gate_md,
+                            "stored_data": {
+                                "verification_status": "NOT_IN_EVIDENCE",
+                                "verifier_errors": gate_errors,
+                                "query_plan": gate_plan.model_dump(mode="json"),
+                                "verified_execution_bundle": gate_bundle.model_dump(mode="json"),
+                                "matched_line_items": [],
+                            },
+                            "stage_a": stage_a_payload,
+                        })
+                        return
+
                     llm_fn = None
                     if online:
                         def _zt_llm(sys_p: str, usr_p: str, schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -626,11 +836,14 @@ def create_app(
                             return {"content": res.content, "finish_reason": res.finish_reason}
                         llm_fn = _zt_llm
 
+                    from querying.policy_and_units import extract_policy_context
+
+                    policy_ctx = extract_policy_context(effective_prompt, doc, llm_callable=None)
                     zt = ZeroTrustQAPipeline(db=db, llm_callable=llm_fn)
                     yield _sse("status", {"message": "Planning deterministic query (json_schema)..."})
                     plan = None
                     try:
-                        plan = zt._plan_with_llm(effective_prompt, doc, summary, findings)
+                        plan = zt._plan_with_llm(effective_prompt, doc, summary, findings, policy_ctx=policy_ctx)
                     except Exception:
                         plan = None
                     if plan is None:
@@ -639,7 +852,7 @@ def create_app(
                     val_errors = validate_query_plan(plan, doc, summary, question=effective_prompt)
                     if val_errors and llm_fn is not None:
                         try:
-                            repaired = zt._plan_with_llm(effective_prompt, doc, summary, findings, repair_error="; ".join(val_errors))
+                            repaired = zt._plan_with_llm(effective_prompt, doc, summary, findings, repair_error="; ".join(val_errors), policy_ctx=policy_ctx)
                             if repaired is not None:
                                 plan = repaired
                                 val_errors = validate_query_plan(plan, doc, summary, question=effective_prompt)
@@ -647,9 +860,46 @@ def create_app(
                             val_errors.append(str(exc))
 
                     if val_errors:
-                        plan = zt._fallback_plan(effective_prompt, doc, findings)
+                        bundle = VerifiedExecutionBundle(
+                            document_id=doc.document_id,
+                            document_profile=doc.document_profile.value,
+                            feasibility="NOT_IN_EVIDENCE" if plan.feasibility == "NOT_IN_EVIDENCE" else "ANSWERABLE",
+                            missing_evidence=val_errors,
+                            policy_parameters=[p.model_dump() for p in policy_ctx.parameters],
+                            document_scale_label=policy_ctx.document_scale_label,
+                        )
+                        deterministic_md = build_deterministic_fallback_report(bundle, findings)
+                        v_errs = ["PLAN_VALIDATION_FAILED", *val_errors]
+                        zt.audit_repo.log_qa_audit(
+                            qa_id=f"QA-{_uuid.uuid4().hex[:10]}",
+                            run_id=run_id,
+                            document_id=active_doc_id,
+                            question=effective_prompt,
+                            planner_json=plan.model_dump(mode="json"),
+                            execution_bundle_json=bundle.model_dump(mode="json"),
+                            verifier_status="FALLBACK_DETERMINISTIC_ONLY",
+                            verifier_errors=v_errs,
+                            model_name="deterministic_only",
+                        )
+                        yield _sse("delta", {"delta": deterministic_md})
+                        yield _sse("done", {
+                            "document_id": active_doc_id,
+                            "result_status": result_status,
+                            "verification_status": "FALLBACK_DETERMINISTIC_ONLY",
+                            "verifier_errors": v_errs,
+                            "answer": deterministic_md,
+                            "stored_data": {
+                                "verification_status": "FALLBACK_DETERMINISTIC_ONLY",
+                                "verifier_errors": v_errs,
+                                "query_plan": plan.model_dump(mode="json"),
+                                "verified_execution_bundle": bundle.model_dump(mode="json"),
+                                "matched_line_items": [],
+                            },
+                            "stage_a": stage_a_payload,
+                        })
+                        return
 
-                    bundle = execute_query_plan(plan, doc, summary)
+                    bundle = execute_query_plan(plan, doc, summary, db_path=db.db_path, policy_ctx=policy_ctx)
                     deterministic_md = render_markdown_from_bundle(
                         bundle, findings, audit_run=audit_run, currency=doc.currency
                     )
@@ -689,8 +939,9 @@ def create_app(
                     # Step 5: Optional 2-3 sentence Auditor Note, streamed live and HARD-GATED
                     note_sys = (
                         "You are an audit reviewer. Write ONLY a 2-3 sentence plain-English Auditor Note "
-                        "summarizing the verified result. Use ONLY exact numbers from VERIFIED_METRICS "
-                        "and AUDIT_FINDINGS. Do NOT create tables or compute new numbers."
+                        "summarizing the verified result. Respect each metric's `semantic_kind` and `unit_kind` "
+                        "(NEVER describe a ROW_COUNT or COUNT_DELTA metric as a currency amount or footing discrepancy). "
+                        "Use ONLY exact numbers from VERIFIED_METRICS and AUDIT_FINDINGS. Do NOT create tables or compute new numbers."
                     )
                     note_usr = (
                         f"QUESTION: {effective_prompt}\n"

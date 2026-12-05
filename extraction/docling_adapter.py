@@ -49,6 +49,7 @@ class DoclingOCRAdapter(BaseOCRAdapter):
     def __init__(self, llama_client: Optional[Any] = None) -> None:
         self.llama_client = llama_client
         self._converter: Optional[Any] = None
+        self._last_row_bboxes: Dict[int, List[float]] = {}
 
     def _get_converter(self) -> Any:
         if self._converter is None:
@@ -58,9 +59,46 @@ class DoclingOCRAdapter(BaseOCRAdapter):
         return self._converter
 
     def _convert_to_markdown(self, file_path: Path) -> str:
-        conv = self._get_converter()
-        res = conv.convert(str(file_path))
-        return res.document.export_to_markdown() or ""
+        from extraction.image_preprocessor import preprocess_image_cv2
+
+        prep_path, is_tmp = preprocess_image_cv2(file_path)
+        try:
+            conv = self._get_converter()
+            res = conv.convert(str(prep_path))
+            self._last_row_bboxes = self._extract_table_row_bboxes(res.document)
+            return res.document.export_to_markdown() or ""
+        finally:
+            if is_tmp and prep_path.exists():
+                try:
+                    prep_path.unlink()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _extract_table_row_bboxes(doc_obj: Any) -> Dict[int, List[float]]:
+        """Extract normalized `[l, t, r, b]` bounding boxes per table row from DoclingDocument."""
+        row_bboxes: Dict[int, List[float]] = {}
+        try:
+            tables = getattr(doc_obj, "tables", None) or []
+            row_idx = 0
+            for tbl in tables:
+                data = getattr(tbl, "data", None)
+                grid = getattr(data, "grid", None) or []
+                for grid_row in grid:
+                    xs0, ys0, xs1, ys1 = [], [], [], []
+                    for cell in grid_row:
+                        bbox = getattr(cell, "bbox", None)
+                        if bbox is not None:
+                            xs0.append(float(getattr(bbox, "l", 0.0)))
+                            ys0.append(float(getattr(bbox, "t", 0.0)))
+                            xs1.append(float(getattr(bbox, "r", 0.0)))
+                            ys1.append(float(getattr(bbox, "b", 0.0)))
+                    if xs0:
+                        row_bboxes[row_idx] = [min(xs0), min(ys0), max(xs1), max(ys1)]
+                    row_idx += 1
+        except Exception:  # noqa: BLE001
+            pass
+        return row_bboxes
 
     @staticmethod
     def _parse_markdown_deterministic(
@@ -249,8 +287,30 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                 if len(cells) != len(sched_headers):
                     continue
 
+                # Skip secondary column subheader rows (e.g. "Current Period (EUR) | Prior Period (EUR)")
+                has_numeric_cell = any(
+                    idx not in {id_col_idx, qty_col_idx, rate_col_idx}
+                    and _clean_money_str(c, default_zero=False) is not None
+                    for idx, c in enumerate(cells)
+                )
+                if not has_numeric_cell and any(
+                    k in row_text_l for k in ("current period", "prior period", "particulars", "line item")
+                ):
+                    cur_idx = next(
+                        (
+                            idx
+                            for idx, c in enumerate(cells)
+                            if idx not in {id_col_idx, qty_col_idx, rate_col_idx}
+                            and "current" in c.lower()
+                        ),
+                        None,
+                    )
+                    if cur_idx is not None:
+                        amt_col_idx = cur_idx
+                    continue
+
                 if amt_col_idx is None:
-                    for idx in range(len(cells) - 1, -1, -1):
+                    for idx in range(len(cells)):
                         if idx not in {id_col_idx, qty_col_idx, rate_col_idx} and _clean_money_str(cells[idx], default_zero=False) is not None:
                             amt_col_idx = idx
                             break
@@ -290,8 +350,8 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                         "description": desc_str,
                         "account_code": hsn_val,
                         "reference": None if is_invoice_table else f"SCH-{sl_val}",
-                        "debit": clean_amt if clean_amt is not None else "0.00",
-                        "credit": "0.00",
+                        "debit": clean_amt,
+                        "credit": "0.00" if clean_amt is not None else None,
                         "amount": clean_amt,
                         "quantity": qty_val,
                         "unit_rate": rate_val,
@@ -347,6 +407,32 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             "transactions": txns,
         }
 
+    @staticmethod
+    def _is_usable_schedule_extraction(det: Optional[Dict[str, Any]], md_text: str) -> bool:
+        """
+        Verify that a deterministic schedule parse did not silently collapse headers
+        or leave most rows without numeric amounts.
+        """
+        if not det or not det.get("transactions"):
+            return False
+        txns = det["transactions"]
+        non_sub = [t for t in txns if not t.get("is_subtotal_row")]
+        if not non_sub:
+            return False
+        non_blank = [t for t in non_sub if t.get("amount") is not None]
+        if not non_blank:
+            return False
+        if len(non_sub) >= 3 and (len(non_blank) / len(non_sub)) < 0.4:
+            return False
+        # Reject if Docling collapsed a numbered data row (e.g. " - 1 Credit risk") into the table header
+        for ln in md_text.splitlines():
+            st = ln.strip()
+            if st.startswith("|") and st.endswith("|"):
+                if re.search(r"\s-\s1\s+[A-Za-z]", st):
+                    return False
+                break
+        return True
+
     def extract_structured_document(
         self,
         file_path: Path,
@@ -360,23 +446,32 @@ class DoclingOCRAdapter(BaseOCRAdapter):
 
         path = Path(file_path)
         doc_id = document_id or path.stem.upper()
+        is_image = path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+        llama_online = self.llama_client is not None and self.llama_client.health().get("status") == "online"
+
         try:
             md_text = self._convert_to_markdown(path)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Docling conversion failed for %s: %s", path.name, exc)
-            return None
+            md_text = ""
 
         if not md_text.strip():
+            if is_image and llama_online:
+                try:
+                    return VisionOCRAdapter(self.llama_client).extract_structured_document(path, document_id=doc_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("VisionOCR fallback failed for %s: %s", path.name, exc)
             return None
 
         # Use deterministic Markdown table parser directly for non-bank general audit schedules
-        # so every cell value (e.g. Compliant / Exception / Review Date) is preserved verbatim.
+        # ONLY when the deterministic table extraction passes quality checks.
         md_low = md_text.lower()
         is_bank_or_ie = (
             ("debit" in md_low and "credit" in md_low)
             or ("opening balance" in md_low)
             or ("income" in md_low and "expenditure" in md_low)
         )
+        det_sched: Optional[Dict[str, Any]] = None
         if not is_bank_or_ie:
             det_sched = self._parse_markdown_deterministic(
                 md_text=md_text,
@@ -384,10 +479,28 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                 source_filename=path.name,
                 engine_name="deterministic_table",
             )
-            if det_sched and det_sched.get("transactions"):
+            if det_sched and det_sched.get("transactions") and self._last_row_bboxes:
+                for idx, txn in enumerate(det_sched["transactions"], start=1):
+                    if idx in self._last_row_bboxes:
+                        txn["source_bbox"] = self._last_row_bboxes[idx]
+            if self._is_usable_schedule_extraction(det_sched, md_text):
+                if is_image and llama_online:
+                    from extraction.image_preprocessor import math_guided_reocr_invoice_rows
+
+                    det_sched, _ = math_guided_reocr_invoice_rows(path, det_sched, self.llama_client)
                 return det_sched
 
-        if self.llama_client is not None and self.llama_client.health().get("status") == "online":
+        # If Docling's deterministic schedule failed quality checks on an image (e.g. collapsed header/columns),
+        # prefer direct Ministral-3-14B Vision OCR on the image before trusting Docling's mangled markdown.
+        if is_image and not is_bank_or_ie and llama_online:
+            try:
+                vis_res = VisionOCRAdapter(self.llama_client).extract_structured_document(path, document_id=doc_id)
+                if isinstance(vis_res, dict) and vis_res.get("transactions"):
+                    return vis_res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("VisionOCR direct extraction failed for %s: %s", path.name, exc)
+
+        if llama_online:
             try:
                 user_prompt = (
                     f"{VisionOCRAdapter._STRUCTURED_JSON_USER_PROMPT}\n\n"
@@ -414,7 +527,7 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Ministral-3 structuring of Docling output failed: %s", exc)
 
-        det = self._parse_markdown_deterministic(
+        det = det_sched if det_sched is not None else self._parse_markdown_deterministic(
             md_text=md_text,
             doc_id=doc_id,
             source_filename=path.name,
@@ -424,11 +537,7 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             return det
 
         # Fallback to direct Ministral-3-14B Vision OCR when Docling misses degraded/skewed image tables
-        if (
-            self.llama_client is not None
-            and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-            and self.llama_client.health().get("status") == "online"
-        ):
+        if is_image and llama_online:
             try:
                 vis_res = VisionOCRAdapter(self.llama_client).extract_structured_document(path, document_id=doc_id)
                 if isinstance(vis_res, dict) and vis_res.get("transactions"):

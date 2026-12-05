@@ -453,6 +453,19 @@ class BankingAuditTaxonomyEngine:
         if document_id:
             try:
                 doc_context = self.report_builder.build_report(document_id)
+                txns_preview = [
+                    {
+                        "row_uid": t.get("row_uid") or t.get("transaction_id"),
+                        "sl_no": t.get("sl_no"),
+                        "section": t.get("section"),
+                        "date": t.get("date"),
+                        "description": t.get("description"),
+                        "debit": t.get("debit"),
+                        "credit": t.get("credit"),
+                        "amount": t.get("amount"),
+                    }
+                    for t in (doc_context.get("transactions") or [])[:100]
+                ]
                 enriched_context += (
                     f"\n\nSTORED_DOCUMENT ({document_id}):\n"
                     + json.dumps(
@@ -460,6 +473,7 @@ class BankingAuditTaxonomyEngine:
                             "financial_summary": doc_context.get("financial_summary"),
                             "current_audit_run": doc_context.get("current_audit_run"),
                             "audit_findings": doc_context.get("audit_findings"),
+                            "line_items": txns_preview,
                         },
                         indent=2,
                         default=str,

@@ -10,7 +10,9 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-_DASH_TOKENS = {"-", "—", "–", "--"}
+from schemas.normalizer import normalize_numeric_string
+
+_DASH_TOKENS = {"-", "—", "–", "--", "nil", "NIL"}
 
 # Matches standard pipe- or whitespace-separated bank lines starting with YYYY-MM-DD
 LINE_TXN_RE = re.compile(
@@ -27,7 +29,8 @@ def _norm_line_amount(token: str) -> str:
     stripped = token.strip()
     if stripped in _DASH_TOKENS:
         return "0.00"
-    return re.sub(r"[₹$€£,\s]", "", stripped)
+    cleaned, _ = normalize_numeric_string(stripped)
+    return cleaned
 
 
 class TableExtractor:

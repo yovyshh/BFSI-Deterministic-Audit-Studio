@@ -231,9 +231,19 @@ class PrecomputationPipeline:
         )
         self.fin_repo.save_summary(summary)
         self.fin_repo.save_analytics(analytics)
+        non_sub = [t for t in doc.transactions if not t.is_subtotal_row]
+        zero_numeric_schedule = len(non_sub) >= 3 and not any(
+            (t.amount is not None or (t.debit is not None and t.debit > 0) or (t.credit is not None and t.credit > 0))
+            for t in non_sub
+        )
+        proc_status = (
+            ProcessingStatus.AWAITING_HUMAN_REVIEW
+            if (val_bundle.extraction_status.value == "INVALID" or zero_numeric_schedule)
+            else ProcessingStatus.PROCESSED
+        )
         self.doc_repo.update_processing_statuses(
             document_id=doc.document_id,
-            processing_status=ProcessingStatus.PROCESSED,
+            processing_status=proc_status,
             extraction_status=val_bundle.extraction_status,
             data_quality_status=val_bundle.data_quality_status,
         )

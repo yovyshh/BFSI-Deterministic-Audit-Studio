@@ -314,6 +314,11 @@ class DatabaseManager:
                 ("is_blank_amount", "INTEGER NOT NULL DEFAULT 0"),
                 ("is_subtotal_row", "INTEGER NOT NULL DEFAULT 0"),
                 ("normalization_warnings_json", "TEXT"),
+                ("debit_minor", "INTEGER"),
+                ("credit_minor", "INTEGER"),
+                ("amount_minor", "INTEGER"),
+                ("running_balance_minor", "INTEGER"),
+                ("txn_epoch_day", "INTEGER"),
             ],
             "financial_summaries": [
                 ("calculated_net_movement", "TEXT"),
@@ -328,3 +333,49 @@ class DatabaseManager:
             for col_name, col_def in cols:
                 if col_name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def};")
+
+        # Backfill minor-unit integer columns & epoch days for legacy rows when needed
+        rows_need_backfill = conn.execute(
+            """
+            SELECT id, txn_date, debit, credit, amount, running_balance, currency
+            FROM transactions
+            WHERE amount_minor IS NULL AND (amount IS NOT NULL OR debit IS NOT NULL OR credit IS NOT NULL)
+            """
+        ).fetchall()
+        if rows_need_backfill:
+            from datetime import date as _dt_date, datetime as _dt_datetime
+            from decimal import Decimal as _Dec, InvalidOperation as _InvOp, ROUND_HALF_UP as _RHU
+
+            def _minor(raw_s, curr):
+                if raw_s is None or str(raw_s).strip() == "":
+                    return None
+                try:
+                    d = _Dec(str(raw_s))
+                except _InvOp:
+                    return None
+                sc = 0 if (curr or "").upper() == "JPY" else 2
+                return int((d * (_Dec(10) ** sc)).quantize(_Dec("1"), rounding=_RHU))
+
+            def _epoch(ds):
+                try:
+                    return (_dt_datetime.strptime(str(ds or "").strip(), "%Y-%m-%d").date() - _dt_date(1970, 1, 1)).days
+                except ValueError:
+                    return None
+
+            for r in rows_need_backfill:
+                curr = r["currency"] or ""
+                conn.execute(
+                    """
+                    UPDATE transactions
+                    SET debit_minor = ?, credit_minor = ?, amount_minor = ?, running_balance_minor = ?, txn_epoch_day = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        _minor(r["debit"], curr),
+                        _minor(r["credit"], curr),
+                        _minor(r["amount"], curr),
+                        _minor(r["running_balance"], curr),
+                        _epoch(r["txn_date"]),
+                        r["id"],
+                    ),
+                )

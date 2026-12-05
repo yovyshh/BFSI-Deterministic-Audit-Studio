@@ -44,6 +44,7 @@ class ProcessingStatus(str, Enum):
     INVALIDATED = "INVALIDATED"
     FAILED = "FAILED"
     NEEDS_HUMAN_REVIEW = "NEEDS_HUMAN_REVIEW"
+    AWAITING_HUMAN_REVIEW = "AWAITING_HUMAN_REVIEW"
 
 
 class DocumentProfile(str, Enum):
