@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from config import ZERO_DECIMAL
-from schemas.document import FinancialDocument
+from schemas.document import DocumentProfile, FinancialDocument
 from schemas.money import format_money
 from schemas.transaction import TransactionRecord
 from .arithmetic_engine import ArithmeticEngine
@@ -67,13 +67,14 @@ class AggregationEngine:
             if dr == ZERO_DECIMAL and cr == ZERO_DECIMAL:
                 zero_count += 1
 
-            if cr > ZERO_DECIMAL:
+            allow_signed = doc.document_profile != DocumentProfile.BANK_STATEMENT
+            if cr > ZERO_DECIMAL or (allow_signed and cr != ZERO_DECIMAL):
                 credits.append(cr)
-                all_positive.append(cr)
+                all_positive.append(abs(cr))
                 credit_txns.append(txn)
-            if dr > ZERO_DECIMAL:
+            if dr > ZERO_DECIMAL or (allow_signed and dr != ZERO_DECIMAL):
                 debits.append(dr)
-                all_positive.append(dr)
+                all_positive.append(abs(dr))
                 debit_txns.append(txn)
 
             date_key = txn.date.strip() if len(txn.date.strip()) == 10 else "UNKNOWN"
