@@ -809,11 +809,12 @@ class VisionOCRAdapter(BaseOCRAdapter):
         '  "statement_period": "string or null",\n'
         '  "reported_total_debits": "printed grand/control total if present, else null",\n'
         '  "schedule_items": [\n'
-        '    {"sl_no": "1 or row ID (e.g. SH-03)", "section": "TABLE_SECTION_NAME", "description": "full row label with all columns/percentages/details", "amount": "primary numeric value or percentage (plain decimal) or null if blank"}\n'
+        '    {"sl_no": "1 or row ID (e.g. SH-03, IN-2011)", "section": "TABLE_SECTION_NAME", "description": "MUST include EVERY non-amount column separated by | (e.g. Role/Entity | User/Owner | Date | Status: Compliant or Non-Compliant/Exception)", "amount": "primary numeric value or percentage (plain decimal) or null if blank"}\n'
         "  ]\n"
         "}\n\n"
         "Critical Rules:\n"
         "1. NEVER invent numbers or recalculate totals — copy printed totals verbatim.\n"
+        "2. In CASE C, NEVER drop Status/Compliance/Exception/Flag columns — always include them in `description` (e.g. `... | Status: Non-Compliant`).\n"
         "2. For blank/empty amount cells, output `null` (do NOT convert blank cells to 0.00); for printed `00.00` or `0.00`, keep `\"0.00\"`.\n"
         "3. Do NOT confuse treasury/account codes inside descriptions (e.g. `130/131`, `290/297`, `210-212`) with amounts.\n"
         "4. If an amount has a space instead of a decimal dot (e.g. `90,000 00`), preserve it or write `90000.00` (NEVER `9000000.00`).\n"
