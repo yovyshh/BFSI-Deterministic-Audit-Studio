@@ -117,5 +117,6 @@ Latest verified run: **44 passed, 1 warning in 9.42s**.
 
 ## Documentation
 
+- [Step-by-Step Manual & Cross-Machine Setup Guide](docs/HOW_TO_RUN.md) — How to run manually, what happens when cloning to another system, and how to run with or without a local GPU/LLM.
 - [System Architecture](docs/architecture.md) — Core compute-first flowchart, orthogonal status model, and dependency-aware invalidation.
 - [Running Session Documentation](docs/SESSION_CHANGELOG.md) — Chronological engineering log, active services, and verification snapshots.
