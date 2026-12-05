@@ -28,6 +28,8 @@ class TransactionRecord(BaseModel):
     debit: Optional[Decimal] = None
     credit: Optional[Decimal] = None
     amount: Optional[Decimal] = None
+    quantity: Optional[Decimal] = None
+    unit_rate: Optional[Decimal] = None
     running_balance: Optional[Decimal] = None
     raw_amount_text: Optional[str] = None
     is_blank_amount: bool = False
@@ -42,7 +44,7 @@ class TransactionRecord(BaseModel):
     allow_both_debit_and_credit: bool = False
     raw_fields: Dict[str, Any] = Field(default_factory=dict)
 
-    @field_serializer("debit", "credit", "amount", "running_balance")
+    @field_serializer("debit", "credit", "amount", "quantity", "unit_rate", "running_balance")
     def _serialize_money(self, value: Optional[Decimal]) -> Optional[str]:
         return format_money(value, currency=self.currency)
 
@@ -103,6 +105,8 @@ class TransactionRecord(BaseModel):
         dr_val = _try_dec("debit")
         cr_val = _try_dec("credit")
         amt_val = _try_dec("amount")
+        qty_val = _try_dec("quantity") if _try_dec("quantity") is not None else _try_dec("qty")
+        rate_val = _try_dec("unit_rate") if _try_dec("unit_rate") is not None else _try_dec("price")
         warnings: List[str] = list(data.get("normalization_warnings") or [])
 
         raw_amt_text = data.get("raw_amount_text") or nested_raw.get("raw_amount_text")
@@ -127,14 +131,21 @@ class TransactionRecord(BaseModel):
                 amt_val = Decimal("0.00")
 
         raw_desc = str(data.get("description", "")).strip()
-        acct_code = data.get("account_code")
+        acct_code = data.get("account_code") or data.get("hsn_sac") or nested_raw.get("hsn_sac")
         acct_prefix = data.get("account_code_prefix")
         clean_desc = raw_desc
         if not acct_code and raw_desc:
             clean_desc, acct_code, acct_prefix = extract_account_code(raw_desc)
         elif acct_code and not acct_prefix:
-            m_pref = str(acct_code).strip().split("/")[0].split("-")[0]
-            acct_prefix = m_pref if m_pref.isdigit() else None
+            code_s = str(acct_code).strip()
+            if "/" in code_s or "-" in code_s:
+                m_pref = code_s.split("/")[0].split("-")[0]
+                acct_prefix = m_pref if m_pref.isdigit() else None
+            elif code_s.isdigit() and len(code_s) >= 4:
+                # HSN/SAC code (e.g. 8471 -> '84', 8504 -> '85', 9987 -> '99')
+                acct_prefix = code_s[:2]
+            elif code_s.isdigit():
+                acct_prefix = code_s
 
         sec_raw = data.get("section") or nested_raw.get("side")
         if sec_raw:
@@ -162,6 +173,8 @@ class TransactionRecord(BaseModel):
             debit=dr_val,
             credit=cr_val,
             amount=amt_val,
+            quantity=qty_val,
+            unit_rate=rate_val,
             running_balance=_try_dec("running_balance"),
             raw_amount_text=str(raw_amt_text) if raw_amt_text is not None else None,
             is_blank_amount=is_blank,

@@ -26,7 +26,9 @@ AUDIT_PROFILES: Dict[str, List[str]] = {
     ],
     "INVOICE_VERIFICATION": [
         "QUAL-001",
+        "INV-001",
         "BAL-001",
+        "BAL-002",
         "DUP-001",
         "CMP-001",
     ],

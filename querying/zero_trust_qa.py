@@ -55,6 +55,17 @@ ALLOWED_SUMMARY_KEYS: Set[str] = {
     "adjusted_total_debits",
     "adjusted_total_credits",
     "adjusted_closing_balance_after_duplicate_reversal",
+    "reported_subtotal",
+    "tax_rate_pct",
+    "reported_tax_total",
+    "reported_grand_total",
+    "calc_subtotal",
+    "calc_tax",
+    "calc_grand_total",
+    "adjusted_subtotal",
+    "adjusted_tax",
+    "adjusted_grand_total",
+    "total_overbilling",
 }
 
 
@@ -144,13 +155,46 @@ def _compute_dedup_summary_metrics(
         # Reversing excess DEBIT adds cash; reversing excess CREDIT subtracts cash
         adj_cb = format_money(calc_cb + excess_dr - excess_cr, doc.currency)
 
-    return {
+    out: Dict[str, Optional[str]] = {
         "excess_duplicate_debits_total": format_money(excess_dr, doc.currency) or "0.00",
         "excess_duplicate_credits_total": format_money(excess_cr, doc.currency) or "0.00",
         "adjusted_total_debits": adj_dr,
         "adjusted_total_credits": adj_cr,
         "adjusted_closing_balance_after_duplicate_reversal": adj_cb,
     }
+
+    if doc.document_profile == DocumentProfile.INVOICE_OR_LEDGER:
+        calc_sub = calc_dr
+        tax_rate = doc.tax_rate_pct
+        calc_tax = (
+            (calc_sub * tax_rate / HUNDRED).quantize(Q2, rounding=ROUND_HALF_UP)
+            if tax_rate is not None
+            else Decimal("0.00")
+        )
+        calc_gt = calc_sub + calc_tax
+        adj_sub = calc_sub - excess_dr
+        adj_tax = (
+            (adj_sub * tax_rate / HUNDRED).quantize(Q2, rounding=ROUND_HALF_UP)
+            if tax_rate is not None
+            else Decimal("0.00")
+        )
+        adj_gt = adj_sub + adj_tax
+        overbilling = (doc.reported_grand_total - adj_gt) if doc.reported_grand_total is not None else None
+        out.update({
+            "reported_subtotal": format_money(doc.reported_subtotal, doc.currency),
+            "tax_rate_pct": str(tax_rate) if tax_rate is not None else None,
+            "reported_tax_total": format_money(doc.reported_tax_total, doc.currency),
+            "reported_grand_total": format_money(doc.reported_grand_total, doc.currency),
+            "calc_subtotal": format_money(calc_sub, doc.currency),
+            "calc_tax": format_money(calc_tax, doc.currency),
+            "calc_grand_total": format_money(calc_gt, doc.currency),
+            "adjusted_subtotal": format_money(adj_sub, doc.currency),
+            "adjusted_tax": format_money(adj_tax, doc.currency),
+            "adjusted_grand_total": format_money(adj_gt, doc.currency),
+            "total_overbilling": format_money(overbilling, doc.currency) if overbilling is not None else None,
+        })
+
+    return out
 
 
 def validate_query_plan(
@@ -405,6 +449,7 @@ def execute_query_plan(
             excl_uids = set(args.get("exclude_row_uids") or [])
             kw = str(args.get("keyword_contains") or "").strip().lower()
             acct_prefix = str(args.get("account_code_prefix") or "").strip()
+            acct_prefixes = {str(p).strip() for p in (args.get("account_code_prefixes") or []) if str(p).strip()}
             has_acct_code = args.get("has_account_code")
             include_blanks = bool(args.get("include_blanks", False))
             include_subtotals = bool(args.get("include_subtotals", False))
@@ -450,6 +495,8 @@ def execute_query_plan(
                     except ValueError:
                         continue
                 if acct_prefix and (t.account_code_prefix or "") != acct_prefix:
+                    continue
+                if acct_prefixes and (t.account_code_prefix or "") not in acct_prefixes:
                     continue
                 if has_acct_code is True and not t.account_code:
                     continue
@@ -1141,7 +1188,7 @@ class ZeroTrustQAPipeline:
             "Set feasibility='ANSWERABLE' whenever the relevant rows/totals exist in LINE_ITEMS or FINANCIAL_SUMMARY "
             "(a footing discrepancy between calculated sum and printed total is an audit finding, NOT FALSE_PREMISE). "
             "For select_rows, supported args are: section, sl_no_list, sl_no_range, row_uids, exclude_row_uids, "
-            "keyword_contains, account_code_prefix, has_account_code, include_blanks, include_subtotals, "
+            "keyword_contains, account_code_prefix, account_code_prefixes, has_account_code, include_blanks, include_subtotals, "
             "exclude_exact_duplicates, min_amount, max_amount, strict_gt, strict_lt, only_blanks, only_explicit_zeros. "
             "To isolate ONLY the extra duplicate rows to reverse, use op='select_duplicate_excess_rows' with args={'direction': 'DEBIT'|'CREDIT'} "
             "(or metric_key='excess_duplicate_debits_total'); to compute deduplicated totals, pass exclude_exact_duplicates=true to select_rows. "

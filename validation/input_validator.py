@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from config import ACCEPTED_DATE_FORMATS
-from schemas.document import DataQualityStatus, ExtractionStatus, FinancialDocument
+from schemas.document import DataQualityStatus, DocumentProfile, ExtractionStatus, FinancialDocument
 from schemas.money import parse_decimal_strict
 
 
@@ -72,7 +72,7 @@ class InputValidator:
                     field="document_id",
                 )
             )
-        if not doc.account_reference:
+        if not doc.account_reference and doc.document_profile != DocumentProfile.INVOICE_OR_LEDGER:
             issues.append(
                 ValidationIssue(
                     severity="REVIEW",
@@ -159,18 +159,21 @@ class InputValidator:
                 seen_ids.add(txn.transaction_id)
 
             if not is_valid_iso_date(txn.date):
-                issues.append(
-                    ValidationIssue(
-                        severity="ERROR",
-                        layer="input",
-                        code="INVALID_TRANSACTION_DATE",
-                        message=f"Transaction '{tid}' has invalid date '{txn.date}' (expected YYYY-MM-DD).",
-                        field="date",
-                        transaction_id=tid,
-                        raw_value=txn.date,
-                        evidence=txn.provenance_dict(),
+                if doc.document_profile == DocumentProfile.INVOICE_OR_LEDGER and (not txn.date or not txn.date.strip()):
+                    pass  # Invoice line items do not require per-row dates
+                else:
+                    issues.append(
+                        ValidationIssue(
+                            severity="ERROR",
+                            layer="input",
+                            code="INVALID_TRANSACTION_DATE",
+                            message=f"Transaction '{tid}' has invalid date '{txn.date}' (expected YYYY-MM-DD).",
+                            field="date",
+                            transaction_id=tid,
+                            raw_value=txn.date,
+                            evidence=txn.provenance_dict(),
+                        )
                     )
-                )
 
             if txn.currency and doc.currency and txn.currency != doc.currency:
                 issues.append(

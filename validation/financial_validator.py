@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import List, Tuple
 
 from config import ZERO_DECIMAL
-from schemas.document import DataQualityStatus, ExtractionStatus, FinancialDocument
+from schemas.document import DataQualityStatus, DocumentProfile, ExtractionStatus, FinancialDocument
 from .extraction_validator import ExtractionValidator
 from .input_validator import InputValidator, ValidationBundle, ValidationIssue
 
@@ -26,28 +26,29 @@ class FinancialValidator:
         has_review = False
         has_incomplete = False
 
-        if doc.opening_balance is None:
-            has_incomplete = True
-            issues.append(
-                ValidationIssue(
-                    severity="REVIEW",
-                    layer="financial",
-                    code="MISSING_OPENING_BALANCE",
-                    message="Document is missing 'opening_balance'.",
-                    field="opening_balance",
+        if doc.document_profile != DocumentProfile.INVOICE_OR_LEDGER:
+            if doc.opening_balance is None:
+                has_incomplete = True
+                issues.append(
+                    ValidationIssue(
+                        severity="REVIEW",
+                        layer="financial",
+                        code="MISSING_OPENING_BALANCE",
+                        message="Document is missing 'opening_balance'.",
+                        field="opening_balance",
+                    )
                 )
-            )
-        if doc.reported_closing_balance is None:
-            has_incomplete = True
-            issues.append(
-                ValidationIssue(
-                    severity="REVIEW",
-                    layer="financial",
-                    code="MISSING_CLOSING_BALANCE",
-                    message="Document is missing 'reported_closing_balance'.",
-                    field="reported_closing_balance",
+            if doc.reported_closing_balance is None:
+                has_incomplete = True
+                issues.append(
+                    ValidationIssue(
+                        severity="REVIEW",
+                        layer="financial",
+                        code="MISSING_CLOSING_BALANCE",
+                        message="Document is missing 'reported_closing_balance'.",
+                        field="reported_closing_balance",
+                    )
                 )
-            )
 
         rb_present = sum(1 for t in doc.transactions if t.running_balance is not None)
         if 0 < rb_present < len(doc.transactions):

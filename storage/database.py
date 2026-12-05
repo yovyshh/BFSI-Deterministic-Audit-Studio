@@ -308,6 +308,8 @@ class DatabaseManager:
                 ("account_code", "TEXT"),
                 ("account_code_prefix", "TEXT"),
                 ("amount", "TEXT"),
+                ("quantity", "TEXT"),
+                ("unit_rate", "TEXT"),
                 ("raw_amount_text", "TEXT"),
                 ("is_blank_amount", "INTEGER NOT NULL DEFAULT 0"),
                 ("is_subtotal_row", "INTEGER NOT NULL DEFAULT 0"),

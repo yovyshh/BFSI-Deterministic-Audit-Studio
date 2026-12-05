@@ -122,6 +122,9 @@ class PrecomputationPipeline:
         if doc is None:
             raise KeyError(f"Document '{document_id}' not found in knowledge store.")
 
+        if profile_name == "BANK_STATEMENT_INTEGRITY" and doc.document_profile.value == "INVOICE_OR_LEDGER":
+            profile_name = "INVOICE_VERIFICATION"
+
         comp_doc: Optional[FinancialDocument] = None
         if comparison_document_id:
             comp_doc = self.doc_repo.get_document(comparison_document_id)

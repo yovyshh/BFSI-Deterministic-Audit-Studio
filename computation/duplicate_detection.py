@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import ZERO_DECIMAL
-from schemas.document import FinancialDocument
+from schemas.document import DocumentProfile, FinancialDocument
 from schemas.money import format_money
 from schemas.transaction import TransactionRecord
 
@@ -48,19 +48,28 @@ class DuplicateDetectionEngine:
         ref_groups: Dict[str, List[TransactionRecord]] = defaultdict(list)
         val_groups: Dict[Tuple[str, str, str], List[TransactionRecord]] = defaultdict(list)
 
+        is_invoice = doc.document_profile == DocumentProfile.INVOICE_OR_LEDGER
         for txn in doc.transactions:
+            if txn.is_subtotal_row or (txn.section or "").upper() == "TAX":
+                continue
             direction, amount = cls._dir_amt(txn)
             amt_s = format_money(amount, doc.currency) or "0.00"
-            d_norm = txn.date.strip()
+            d_norm = (txn.date or "").strip()
             r_norm = cls._norm(txn.reference)
             desc_norm = cls._norm(txn.description)
 
-            if r_norm:
-                ref_groups[r_norm].append(txn)
-                exact_groups[(r_norm, d_norm, direction, amt_s, desc_norm)].append(txn)
+            if is_invoice:
+                acct_norm = cls._norm(txn.account_code)
+                qty_s = str(txn.quantity) if txn.quantity is not None else ""
+                rate_s = format_money(txn.unit_rate, doc.currency) or ""
+                exact_groups[(acct_norm, f"{qty_s}|{rate_s}", direction, amt_s, desc_norm)].append(txn)
+            else:
+                if r_norm:
+                    ref_groups[r_norm].append(txn)
+                    exact_groups[(r_norm, d_norm, direction, amt_s, desc_norm)].append(txn)
 
-            if direction in {"CREDIT", "DEBIT"}:
-                val_groups[(d_norm, direction, amt_s)].append(txn)
+                if direction in {"CREDIT", "DEBIT"}:
+                    val_groups[(d_norm, direction, amt_s)].append(txn)
 
         exact_duplicates: List[Dict[str, Any]] = []
         exact_ids: set[str] = set()

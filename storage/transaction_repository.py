@@ -34,10 +34,11 @@ class TransactionRepository:
                     INSERT INTO transactions (
                         document_id, document_version, transaction_id, row_uid, sl_no, section,
                         txn_date, description, account_code, account_code_prefix, reference, debit, credit, amount,
+                        quantity, unit_rate,
                         running_balance, raw_amount_text, is_blank_amount, is_subtotal_row,
                         normalization_warnings_json, currency, source_page, source_bbox_json,
                         raw_extracted_text, extraction_method, extraction_confidence, raw_fields_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc.document_id,
@@ -54,6 +55,8 @@ class TransactionRepository:
                         format_money(txn.debit, txn.currency or doc.currency),
                         format_money(txn.credit, txn.currency or doc.currency),
                         format_money(txn.amount, txn.currency or doc.currency),
+                        str(txn.quantity) if txn.quantity is not None else None,
+                        format_money(txn.unit_rate, txn.currency or doc.currency),
                         format_money(txn.running_balance, txn.currency or doc.currency),
                         txn.raw_amount_text,
                         1 if txn.is_blank_amount else 0,
@@ -146,6 +149,16 @@ class TransactionRepository:
                     amount=(
                         parse_decimal_strict(r["amount"], "amount")
                         if ("amount" in keys and r["amount"] is not None)
+                        else None
+                    ),
+                    quantity=(
+                        parse_decimal_strict(r["quantity"], "quantity")
+                        if ("quantity" in keys and r["quantity"] is not None)
+                        else None
+                    ),
+                    unit_rate=(
+                        parse_decimal_strict(r["unit_rate"], "unit_rate")
+                        if ("unit_rate" in keys and r["unit_rate"] is not None)
                         else None
                     ),
                     running_balance=(

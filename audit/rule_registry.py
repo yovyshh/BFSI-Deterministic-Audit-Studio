@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Dict, List, Optional
 
 from config import DEFAULT_VARIANCE_TOLERANCE, ZERO_DECIMAL
@@ -171,6 +171,88 @@ def _rule_bal_001(
 ) -> AuditFinding:
     agg = context.get("aggregates") or AggregationEngine.compute_aggregates(doc)
     tol: Decimal = context.get("variance_tolerance", DEFAULT_VARIANCE_TOLERANCE)
+
+    # Invoice-specific Subtotal, Tax & Grand Total Footing
+    if doc.document_profile == DocumentProfile.INVOICE_OR_LEDGER and (
+        doc.reported_subtotal is not None
+        or doc.reported_tax_total is not None
+        or doc.reported_grand_total is not None
+        or doc.tax_rate_pct is not None
+    ):
+        line_items = [
+            t for t in doc.transactions
+            if not t.is_subtotal_row and (t.section or "").upper() != "TAX" and not t.is_blank_amount
+        ]
+        calc_subtotal = sum(
+            (t.amount if t.amount is not None else (t.debit if t.debit is not None else ZERO_DECIMAL) for t in line_items),
+            ZERO_DECIMAL,
+        )
+        calc_tax = (
+            (calc_subtotal * doc.tax_rate_pct / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if doc.tax_rate_pct is not None
+            else ZERO_DECIMAL
+        )
+        calc_grand_total = calc_subtotal + calc_tax
+
+        inv_variances: Dict[str, Any] = {}
+        inv_ev: List[Dict[str, Any]] = []
+        if doc.reported_subtotal is not None:
+            sub_v = calc_subtotal - doc.reported_subtotal
+            inv_variances["subtotal_variance"] = format_money(sub_v, doc.currency)
+            if abs(sub_v) > tol:
+                inv_ev.append({"field": "reported_subtotal", "expected": format_money(calc_subtotal, doc.currency), "actual": format_money(doc.reported_subtotal, doc.currency), "variance": format_money(sub_v, doc.currency)})
+        if doc.reported_tax_total is not None and doc.tax_rate_pct is not None:
+            tax_v = calc_tax - doc.reported_tax_total
+            inv_variances["tax_variance"] = format_money(tax_v, doc.currency)
+            if abs(tax_v) > tol:
+                inv_ev.append({"field": "reported_tax_total", "expected": format_money(calc_tax, doc.currency), "actual": format_money(doc.reported_tax_total, doc.currency), "variance": format_money(tax_v, doc.currency)})
+        if doc.reported_grand_total is not None:
+            gt_v = calc_grand_total - doc.reported_grand_total
+            inv_variances["grand_total_variance"] = format_money(gt_v, doc.currency)
+            if abs(gt_v) > tol:
+                inv_ev.append({"field": "reported_grand_total", "expected": format_money(calc_grand_total, doc.currency), "actual": format_money(doc.reported_grand_total, doc.currency), "variance": format_money(gt_v, doc.currency)})
+
+        inv_inputs = {
+            "reported_subtotal": format_money(doc.reported_subtotal, doc.currency),
+            "tax_rate_pct": str(doc.tax_rate_pct) if doc.tax_rate_pct is not None else None,
+            "reported_tax_total": format_money(doc.reported_tax_total, doc.currency),
+            "reported_grand_total": format_money(doc.reported_grand_total, doc.currency),
+        }
+        inv_calc = {
+            "calc_subtotal": format_money(calc_subtotal, doc.currency),
+            "calc_tax": format_money(calc_tax, doc.currency),
+            "calc_grand_total": format_money(calc_grand_total, doc.currency),
+            "line_item_count": len(line_items),
+            "variances": inv_variances,
+        }
+        if inv_ev:
+            return _make_finding(
+                META_BAL_001,
+                doc,
+                audit_run_id,
+                status=AuditStatus.FAIL,
+                reason_code="INVOICE_FOOTING_MISMATCH",
+                summary=f"Invoice footing failed ({len(inv_ev)} mismatch(es)): calc_subtotal={inv_calc['calc_subtotal']}, calc_tax={inv_calc['calc_tax']}, calc_grand_total={inv_calc['calc_grand_total']}.",
+                expected_value=inv_calc,
+                actual_value=inv_inputs,
+                variance=inv_variances,
+                calculation_inputs=inv_inputs,
+                calculated_values=inv_calc,
+                evidence_refs=inv_ev,
+            )
+        return _make_finding(
+            META_BAL_001,
+            doc,
+            audit_run_id,
+            status=AuditStatus.PASS,
+            reason_code="INVOICE_FOOTING_MATCH",
+            summary=f"Invoice subtotal ({inv_calc['calc_subtotal']}), tax ({inv_calc['calc_tax']}), and grand total ({inv_calc['calc_grand_total']}) reconciled.",
+            expected_value=inv_calc,
+            actual_value=inv_inputs,
+            variance=inv_variances,
+            calculation_inputs=inv_inputs,
+            calculated_values=inv_calc,
+        )
 
     total_credits: Decimal = agg["total_credits"]
     total_debits: Decimal = agg["total_debits"]
@@ -848,6 +930,91 @@ def _rule_con_001(
     )
 
 
+META_INV_001 = RuleMetadata(
+    rule_id="INV-001",
+    rule_name="Invoice Line-Item Extension Verification (Qty * Rate = Amount)",
+    category="ledger_integrity",
+    version="1.0",
+    severity="high",
+    execution="deterministic",
+    description="Verifies quantity * unit_rate == amount in exact Decimal for every invoice line item.",
+)
+
+
+def _rule_inv_001(
+    doc: FinancialDocument,
+    val_bundle: ValidationBundle,
+    context: Dict[str, Any],
+    audit_run_id: str,
+) -> AuditFinding:
+    if doc.document_profile != DocumentProfile.INVOICE_OR_LEDGER:
+        return _make_finding(
+            META_INV_001,
+            doc,
+            audit_run_id,
+            status=AuditStatus.NOT_APPLICABLE,
+            reason_code="NOT_APPLICABLE_FOR_PROFILE",
+            summary=f"Invoice line-item extension check is not applicable for {doc.document_profile.value} documents.",
+        )
+
+    tol: Decimal = context.get("variance_tolerance", DEFAULT_VARIANCE_TOLERANCE)
+    checked = 0
+    mismatches: List[Dict[str, Any]] = []
+    for t in doc.transactions:
+        if t.is_subtotal_row or (t.section or "").upper() == "TAX":
+            continue
+        if t.quantity is None or t.unit_rate is None:
+            continue
+        checked += 1
+        expected = (t.quantity * t.unit_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        actual = t.amount if t.amount is not None else (t.debit if t.debit is not None else ZERO_DECIMAL)
+        diff = actual - expected
+        if abs(diff) > tol:
+            mismatches.append({
+                "row_uid": t.row_uid or t.transaction_id,
+                "description": t.description,
+                "quantity": str(t.quantity),
+                "unit_rate": format_money(t.unit_rate, doc.currency),
+                "expected_amount": format_money(expected, doc.currency),
+                "actual_amount": format_money(actual, doc.currency),
+                "variance": format_money(diff, doc.currency),
+            })
+
+    if checked == 0:
+        return _make_finding(
+            META_INV_001,
+            doc,
+            audit_run_id,
+            status=AuditStatus.NOT_RUN,
+            reason_code="NO_QTY_RATE_COLUMNS",
+            summary="No invoice line items carry both quantity and unit_rate; INV-001 not run.",
+        )
+    if mismatches:
+        return _make_finding(
+            META_INV_001,
+            doc,
+            audit_run_id,
+            status=AuditStatus.FAIL,
+            reason_code="LINE_EXTENSION_MISMATCH",
+            summary=f"{len(mismatches)} of {checked} invoice line item(s) failed qty * unit_rate == amount.",
+            expected_value="0 mismatches",
+            actual_value=f"{len(mismatches)} mismatches",
+            calculated_values={"checked_count": checked, "mismatch_count": len(mismatches), "mismatches": mismatches},
+            evidence_refs=mismatches,
+        )
+    return _make_finding(
+        META_INV_001,
+        doc,
+        audit_run_id,
+        status=AuditStatus.PASS,
+        reason_code="LINE_EXTENSIONS_MATCH",
+        summary=f"All {checked} invoice line item(s) passed qty * unit_rate == amount.",
+        expected_value="0 mismatches",
+        actual_value="0 mismatches",
+        calculated_values={"checked_count": checked, "mismatch_count": 0},
+    )
+
+
 class RuleRegistry:
     """Registry of versioned deterministic BFSI audit rules."""
 
@@ -875,6 +1042,7 @@ class RuleRegistry:
         reg.register(META_RUN_001, lambda d, v, c, r: _make_finding(META_RUN_001, d, r, **_rule_bal_003(d, v, c, r).model_dump(include={"status", "reason_code", "summary", "expected_value", "actual_value", "variance", "calculation_inputs", "calculated_values", "evidence_refs", "limitations"})))
         reg.register(META_SUB_001, _rule_sub_001)
         reg.register(META_CON_001, _rule_con_001)
+        reg.register(META_INV_001, _rule_inv_001)
         reg.register(META_DUP_001, _rule_dup_001)
         reg.register(META_MIS_001, _rule_mis_001)
         reg.register(META_CMP_001, _rule_cmp_001)

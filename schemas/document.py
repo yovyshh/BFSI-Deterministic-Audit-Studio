@@ -71,6 +71,10 @@ class FinancialDocument(BaseModel):
     reported_closing_balance: Optional[Decimal] = None
     reported_total_credits: Optional[Decimal] = None
     reported_total_debits: Optional[Decimal] = None
+    reported_subtotal: Optional[Decimal] = None
+    tax_rate_pct: Optional[Decimal] = None
+    reported_tax_total: Optional[Decimal] = None
+    reported_grand_total: Optional[Decimal] = None
     reported_net_movement: Optional[Decimal] = None
     reported_transaction_count: Optional[int] = None
     expected_references: Optional[List[str]] = None
@@ -92,6 +96,10 @@ class FinancialDocument(BaseModel):
         "reported_closing_balance",
         "reported_total_credits",
         "reported_total_debits",
+        "reported_subtotal",
+        "tax_rate_pct",
+        "reported_tax_total",
+        "reported_grand_total",
         "reported_net_movement",
     )
     def _serialize_money(self, value: Optional[Decimal]) -> Optional[str]:
@@ -175,6 +183,10 @@ class FinancialDocument(BaseModel):
             reported_closing_balance=cl_bal,
             reported_total_credits=_try_dec("reported_total_credits"),
             reported_total_debits=_try_dec("reported_total_debits"),
+            reported_subtotal=_try_dec("reported_subtotal"),
+            tax_rate_pct=_try_dec("tax_rate_pct"),
+            reported_tax_total=_try_dec("reported_tax_total"),
+            reported_grand_total=_try_dec("reported_grand_total"),
             reported_net_movement=_try_dec("reported_net_movement"),
             reported_transaction_count=rep_cnt,
             expected_references=exp_refs,

@@ -483,5 +483,82 @@ def test_duplicate_credit_reversal_subtracts_from_closing_balance(tmp_path: Path
     assert any("DUPLICATE_SIGN_ERROR" in e for e in errs)
 
 
+def test_b2b_tax_invoice_inv_2026_0842_end_to_end(tmp_path: Path):
+    from audit.rule_executor import PrecomputationPipeline
+    from ingestion.document_ingestion import DocumentIngestionService
+    from querying.zero_trust_qa import PlanStep, ZeroTrustQueryPlan, execute_query_plan
+    from storage.database import DatabaseManager
+
+    inv_md = """### VERTEX INDUSTRIAL SYSTEMS PVT. LTD. — TAX INVOICE
+- **Invoice No:** INV-2026-0842
+- **Currency:** INR
+
+| Sl. | HSN/SAC | Description | Qty | Unit Rate (₹) | Amount (₹) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 8471 | Industrial PLC Controller Unit | 4 | 32,500.00 | 1,30,000.00 |
+| 2 | 8504 | 24V DC Power Supply Module | 10 | 4,800.00 | 48,000.00 |
+| 3 | 8537 | Control Panel Enclosure IP65 | 2 | 18,500.00 | 37,000.00 |
+| 4 | 9987 | On-Site Calibration Service | 1 | 12,500.00 | 12,500.00 |
+| 5 | 9987 | On-Site Calibration Service | 1 | 12,500.00 | 12,500.00 |
+| 6 | 8544 | Shielded Control Cable (100m) | 5 | 3,600.00 | 18,000.00 |
+
+| Subtotal | ₹2,68,000.00 |
+| GST (18%) | ₹48,240.00 |
+| Grand Total | ₹3,16,240.00 |
+"""
+    md_file = tmp_path / "inv_2026_0842.md"
+    md_file.write_text(inv_md, encoding="utf-8")
+
+    db = DatabaseManager(tmp_path / "inv_0842.db")
+    doc = DocumentIngestionService(db).process_file(md_file, document_id="INV_2026_0842")
+    assert doc.document_profile.value == "INVOICE_OR_LEDGER"
+    assert str(doc.reported_subtotal) == "268000.00"
+    assert str(doc.tax_rate_pct) == "18"
+    assert str(doc.reported_tax_total) == "48240.00"
+    assert str(doc.reported_grand_total) == "316240.00"
+    assert len(doc.transactions) == 6
+
+    run, summary, _, findings = PrecomputationPipeline(db).process_document("INV_2026_0842")
+    by_rule = {f.rule_id: f for f in findings}
+    assert by_rule["QUAL-001"].status.value == "PASS", by_rule["QUAL-001"].evidence_refs
+    assert by_rule["INV-001"].status.value == "PASS"
+    assert by_rule["BAL-001"].status.value == "FAIL"
+    assert by_rule["BAL-001"].calculated_values["calc_subtotal"] == "258000.00"
+    assert by_rule["BAL-001"].variance["subtotal_variance"] == "-10000.00"
+    assert by_rule["BAL-001"].calculated_values["calc_tax"] == "46440.00"
+    assert by_rule["BAL-001"].calculated_values["calc_grand_total"] == "304440.00"
+    assert by_rule["DUP-001"].status.value == "FAIL"
+    assert by_rule["DUP-001"].calculated_values["exact_duplicate_groups"] == 1
+    assert by_rule["DUP-001"].calculated_values["excess_duplicate_debits_total"] == "12500.00"
+    assert by_rule["BAL-002"].status.value == "NOT_APPLICABLE"
+    assert run.overall_audit_status.value == "FAIL"
+
+    # Verify deduplicated invoice summary fields + Hardware (HSN 84xx/85xx) shares
+    plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[
+            PlanStep(step_id="s_hw", op="select_rows", args={"account_code_prefixes": ["84", "85"]}),
+            PlanStep(step_id="s_hw_sum", op="sum_rows", args={"step_ref": "s_hw"}),
+            PlanStep(step_id="s_calc_sub", op="get_summary_metric", args={"metric_key": "calc_subtotal"}),
+            PlanStep(step_id="s_hw_gross_pct", op="ratio_pct", args={"numerator_ref": "s_hw_sum", "denominator_ref": "s_calc_sub"}),
+            PlanStep(step_id="s_adj_sub", op="get_summary_metric", args={"metric_key": "adjusted_subtotal"}),
+            PlanStep(step_id="s_hw_adj_pct", op="ratio_pct", args={"numerator_ref": "s_hw_sum", "denominator_ref": "s_adj_sub"}),
+            PlanStep(step_id="s_adj_tax", op="get_summary_metric", args={"metric_key": "adjusted_tax"}),
+            PlanStep(step_id="s_adj_gt", op="get_summary_metric", args={"metric_key": "adjusted_grand_total"}),
+            PlanStep(step_id="s_overbill", op="get_summary_metric", args={"metric_key": "total_overbilling"}),
+        ],
+    )
+    bundle = execute_query_plan(plan, doc, summary.model_dump(mode="json"))
+    by_step = {m.step_id: m.value for m in bundle.metrics}
+    assert by_step["s_hw_sum"] == "233000.00"
+    assert by_step["s_hw_gross_pct"] == "90.31"
+    assert by_step["s_adj_sub"] == "245500.00"
+    assert by_step["s_hw_adj_pct"] == "94.91"
+    assert by_step["s_adj_tax"] == "44190.00"
+    assert by_step["s_adj_gt"] == "289690.00"
+    assert by_step["s_overbill"] == "26550.00"
+
+
+
 
 

@@ -173,18 +173,26 @@ class DoclingOCRAdapter(BaseOCRAdapter):
             seq += 1
 
         if not txns and opening is None and closing is None:
-            # Fallback: parse general Markdown audit schedule tables (e.g. SoD, LCR, BSA/AML) deterministically
+            # Fallback: parse general Markdown audit schedule or tax invoice tables deterministically
             sched_headers: List[str] = []
             sched_txns: List[Dict[str, Any]] = []
             reported_total: Optional[str] = None
+            reported_subtotal: Optional[str] = None
+            reported_tax_total: Optional[str] = None
+            reported_grand_total: Optional[str] = None
+            tax_rate_pct: Optional[str] = None
             amt_col_idx: Optional[int] = None
             id_col_idx: Optional[int] = None
+            hsn_col_idx: Optional[int] = None
+            qty_col_idx: Optional[int] = None
+            rate_col_idx: Optional[int] = None
+            is_invoice_table = False
 
-            for raw_line in md_text.splitlines():
+            for raw_line in md_clean.splitlines():
                 line = raw_line.strip()
                 if not (line.startswith("|") and line.endswith("|")):
                     continue
-                cells = [c.strip() for c in line.strip("|").split("|")]
+                cells = [re.sub(r"^\*+|\*+$", "", c.strip()).strip() for c in line.strip("|").split("|")]
                 if not cells or all(set(c) <= {"-", ":"} for c in cells):
                     continue
                 if not sched_headers:
@@ -194,22 +202,56 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                         (idx for idx, h in enumerate(lh) if any(k in h for k in ("id", "sl", "ticket", "#"))),
                         0,
                     )
+                    hsn_col_idx = next(
+                        (idx for idx, h in enumerate(lh) if any(k in h for k in ("hsn", "sac", "sku"))),
+                        None,
+                    )
+                    qty_col_idx = next(
+                        (idx for idx, h in enumerate(lh) if any(k in h for k in ("qty", "quantity"))),
+                        None,
+                    )
+                    rate_col_idx = next(
+                        (idx for idx, h in enumerate(lh) if any(k in h for k in ("unit rate", "rate", "price"))),
+                        None,
+                    )
                     amt_col_idx = next(
                         (
                             idx
                             for idx, h in enumerate(lh)
-                            if any(k in h for k in ("amount", "cap", "value", "exposure", "total", "balance", "usd", "inr", "eur", "loss"))
+                            if idx != rate_col_idx
+                            and any(k in h for k in ("amount", "line total", "cap", "value", "exposure", "total", "balance", "usd", "inr", "eur", "loss"))
                         ),
                         None,
                     )
+                    is_invoice_table = any(x is not None for x in (hsn_col_idx, qty_col_idx, rate_col_idx))
                     continue
+
+                # Handle bottom 2-column summary blocks (e.g. | Subtotal | 2,68,000.00 |, | GST (18%) | 48,240.00 |)
+                row_text_l = " ".join(cells).lower()
+                last_num = _clean_money_str(cells[-1], default_zero=False) if cells else None
+                if "subtotal" in row_text_l or "sub total" in row_text_l:
+                    if last_num is not None:
+                        reported_subtotal = last_num
+                    continue
+                if re.search(r"\b(?:gst|cgst|sgst|igst|vat|tax)\b", row_text_l) and len(cells) <= 3:
+                    m_rate = re.search(r"(\d+(?:\.\d+)?)\s*%", row_text_l)
+                    if m_rate and tax_rate_pct is None:
+                        tax_rate_pct = m_rate.group(1)
+                    if last_num is not None:
+                        reported_tax_total = last_num
+                    continue
+                if "grand total" in row_text_l and len(cells) <= 3:
+                    if last_num is not None:
+                        reported_grand_total = last_num
+                        reported_total = last_num
+                    continue
+
                 if len(cells) != len(sched_headers):
                     continue
 
                 if amt_col_idx is None:
-                    # Pick the column with numeric currency-like values
                     for idx in range(len(cells) - 1, -1, -1):
-                        if idx != id_col_idx and _clean_money_str(cells[idx], default_zero=False) is not None:
+                        if idx not in {id_col_idx, qty_col_idx, rate_col_idx} and _clean_money_str(cells[idx], default_zero=False) is not None:
                             amt_col_idx = idx
                             break
 
@@ -218,31 +260,41 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                 clean_amt = _clean_money_str(raw_amt, default_zero=False)
                 is_blank = clean_amt is None
 
+                hsn_val = cells[hsn_col_idx] if hsn_col_idx is not None and cells[hsn_col_idx] else None
+                qty_val = _clean_money_str(cells[qty_col_idx], default_zero=False) if qty_col_idx is not None else None
+                rate_val = _clean_money_str(cells[rate_col_idx], default_zero=False) if rate_col_idx is not None else None
+
                 desc_parts: List[str] = []
+                skip_idxs = {id_col_idx, amt_col_idx, hsn_col_idx, qty_col_idx, rate_col_idx}
                 for idx, (hdr, val) in enumerate(zip(sched_headers, cells)):
-                    if idx in {id_col_idx, amt_col_idx} or not val:
+                    if idx in skip_idxs or not val:
                         continue
                     desc_parts.append(f"{hdr}: {val}" if desc_parts else val)
                 desc_str = " | ".join(desc_parts) or sl_val
-                row_text_l = " ".join(cells).lower()
                 is_sub = "grand total" in row_text_l or row_text_l.strip().startswith("total")
-                if is_sub and clean_amt is not None and reported_total is None:
-                    reported_total = clean_amt
+                if is_sub and clean_amt is not None:
+                    if reported_total is None:
+                        reported_total = clean_amt
+                    if is_invoice_table and reported_grand_total is None:
+                        reported_grand_total = clean_amt
 
                 seq_n = len(sched_txns) + 1
                 sched_txns.append(
                     {
-                        "transaction_id": f"SCH_{seq_n:04d}",
-                        "row_uid": f"SCH_{seq_n:04d}",
+                        "transaction_id": f"INV_{seq_n:04d}" if is_invoice_table else f"SCH_{seq_n:04d}",
+                        "row_uid": f"INV_{seq_n:04d}" if is_invoice_table else f"SCH_{seq_n:04d}",
                         "document_id": doc_id,
                         "sl_no": sl_val,
-                        "section": "SCHEDULE",
-                        "date": "2024-12-31",
+                        "section": "LINE_ITEM" if is_invoice_table else "SCHEDULE",
+                        "date": "" if is_invoice_table else "2024-12-31",
                         "description": desc_str,
-                        "reference": f"SCH-{sl_val}",
+                        "account_code": hsn_val,
+                        "reference": None if is_invoice_table else f"SCH-{sl_val}",
                         "debit": clean_amt if clean_amt is not None else "0.00",
                         "credit": "0.00",
                         "amount": clean_amt,
+                        "quantity": qty_val,
+                        "unit_rate": rate_val,
                         "is_blank_amount": is_blank,
                         "is_subtotal_row": is_sub,
                         "running_balance": None,
@@ -253,8 +305,9 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                         "extraction_method": f"docling:{engine_name}",
                         "extraction_confidence": 0.94,
                         "raw_fields": {
-                            "side": "SCHEDULE",
+                            "side": "LINE_ITEM" if is_invoice_table else "SCHEDULE",
                             "sl_no": sl_val,
+                            "hsn_sac": hsn_val,
                             "raw_amount_text": raw_amt,
                             "is_blank_null": is_blank,
                         },
@@ -269,6 +322,10 @@ class DoclingOCRAdapter(BaseOCRAdapter):
                     "account_reference": account_ref,
                     "currency": currency,
                     "reported_total_debits": reported_total,
+                    "reported_subtotal": reported_subtotal,
+                    "tax_rate_pct": tax_rate_pct,
+                    "reported_tax_total": reported_tax_total,
+                    "reported_grand_total": reported_grand_total,
                     "extraction_method": f"docling:{engine_name}",
                     "source_filename": source_filename,
                     "transactions": sched_txns,

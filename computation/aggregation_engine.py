@@ -53,7 +53,7 @@ class AggregationEngine:
         )
 
         for txn in doc.transactions:
-            if txn.is_subtotal_row:
+            if txn.is_subtotal_row or (txn.section or "").upper() == "TAX":
                 subtotal_count += 1
                 continue
 
