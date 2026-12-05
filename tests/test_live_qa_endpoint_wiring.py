@@ -389,5 +389,99 @@ def test_southern_coastal_q2_dedup_510_series_and_duplicate_reversal(tmp_path: P
     ev_uids = {r["row_uid"] for r in bundle["evidence_rows"]}
     assert "DOC_0011" in ev_uids
 
+    # 3. Verify Stage 2 Sign Guard rejects subtracting a duplicate DEBIT and using gross total_debits for dedup ratio
+    wrong_sign_plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[
+            PlanStep(step_id="s_510_dedup", op="select_rows", args={"section": "DEBIT", "account_code_prefix": "510", "exclude_exact_duplicates": True}),
+            PlanStep(step_id="s_510_dedup_sum", op="sum_rows", args={"step_ref": "s_510_dedup"}),
+            PlanStep(step_id="s_gross_dr", op="get_summary_metric", args={"metric_key": "total_debits"}),
+            PlanStep(step_id="s_wrong_pct", op="ratio_pct", args={"numerator_ref": "s_510_dedup_sum", "denominator_ref": "s_gross_dr"}),
+            PlanStep(step_id="s_cb", op="get_summary_metric", args={"metric_key": "calculated_closing_balance"}),
+            PlanStep(step_id="s_dup_dr", op="get_summary_metric", args={"metric_key": "excess_duplicate_debits_total"}),
+            PlanStep(step_id="s_wrong_cb", op="subtract", args={"left_ref": "s_cb", "right_ref": "s_dup_dr"}),
+        ],
+    )
+    sign_errs = validate_query_plan(wrong_sign_plan, doc, summary.model_dump(mode="json"), question=question)
+    assert any("DUPLICATE_SIGN_ERROR" in e for e in sign_errs)
+    assert any("DEDUP_DENOMINATOR_ERROR" in e for e in sign_errs)
+
+    # 4. Verify precomputed adjusted_total_debits & reverse_duplicate_impact give exact M6=20.73 and M8=1356550.00
+    precomp_plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[
+            PlanStep(step_id="s_510_dedup", op="select_rows", args={"section": "DEBIT", "account_code_prefix": "510", "exclude_exact_duplicates": True}),
+            PlanStep(step_id="s_510_dedup_sum", op="sum_rows", args={"step_ref": "s_510_dedup"}),
+            PlanStep(step_id="s_adj_dr", op="get_summary_metric", args={"metric_key": "adjusted_total_debits"}),
+            PlanStep(step_id="s_m6", op="ratio_pct", args={"numerator_ref": "s_510_dedup_sum", "denominator_ref": "s_adj_dr"}),
+            PlanStep(step_id="s_m8", op="reverse_duplicate_impact", args={}),
+        ],
+    )
+    from querying.zero_trust_qa import execute_query_plan
+    p_bundle = execute_query_plan(precomp_plan, doc, summary.model_dump(mode="json"))
+    p_by_step = {m.step_id: m.value for m in p_bundle.metrics}
+    assert p_by_step["s_adj_dr"] == "878950.00"
+    assert p_by_step["s_m6"] == "20.73"
+    assert p_by_step["s_m8"] == "1356550.00"
+
+
+def test_duplicate_credit_reversal_subtracts_from_closing_balance(tmp_path: Path):
+    from audit.rule_executor import PrecomputationPipeline
+    from ingestion.document_ingestion import DocumentIngestionService
+    from querying.zero_trust_qa import (
+        PlanStep,
+        ZeroTrustQueryPlan,
+        execute_query_plan,
+        validate_query_plan,
+    )
+    from storage.database import DatabaseManager
+
+    dup_cr_md = """### Credit Reversal Test Bank
+- **Account Number:** CR-TEST-01
+- **Currency:** INR
+- **Opening Balance:** ₹1,00,000.00
+- **Closing Balance:** ₹1,50,000.00
+
+| Date | Description | Reference | Debit | Credit | Balance |
+| --- | --- | --- | --- | --- | --- |
+| 2026-07-01 | Opening Balance | — | — | — | 1,00,000.00 |
+| 2026-07-05 | Duplicate Deposit | DEP-777 | — | 25,000.00 | 1,25,000.00 |
+| 2026-07-05 | Duplicate Deposit | DEP-777 | — | 25,000.00 | 1,50,000.00 |
+"""
+    md_file = tmp_path / "dup_credit.md"
+    md_file.write_text(dup_cr_md, encoding="utf-8")
+
+    db = DatabaseManager(tmp_path / "dup_cr.db")
+    doc = DocumentIngestionService(db).process_file(md_file, document_id="DUP_CR_DOC")
+    _, summary, _, _ = PrecomputationPipeline(db).process_document("DUP_CR_DOC")
+
+    # Reversing an excess CREDIT of 25,000.00 must SUBTRACT from 150,000.00 -> 125,000.00
+    plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[
+            PlanStep(step_id="s_adj_cr", op="get_summary_metric", args={"metric_key": "adjusted_total_credits"}),
+            PlanStep(step_id="s_adj_cb", op="get_summary_metric", args={"metric_key": "adjusted_closing_balance_after_duplicate_reversal"}),
+            PlanStep(step_id="s_rev", op="reverse_duplicate_impact", args={}),
+        ],
+    )
+    bundle = execute_query_plan(plan, doc, summary.model_dump(mode="json"))
+    by_step = {m.step_id: m.value for m in bundle.metrics}
+    assert by_step["s_adj_cr"] == "25000.00"
+    assert by_step["s_adj_cb"] == "125000.00"
+    assert by_step["s_rev"] == "125000.00"
+
+    # Stage 2 Sign Guard rejects ADDING a duplicate CREDIT to closing balance
+    bad_cr_plan = ZeroTrustQueryPlan(
+        feasibility="ANSWERABLE",
+        steps=[
+            PlanStep(step_id="s_cb", op="get_summary_metric", args={"metric_key": "calculated_closing_balance"}),
+            PlanStep(step_id="s_dup_cr", op="get_summary_metric", args={"metric_key": "excess_duplicate_credits_total"}),
+            PlanStep(step_id="s_wrong", op="add", args={"left_ref": "s_cb", "right_ref": "s_dup_cr"}),
+        ],
+    )
+    errs = validate_query_plan(bad_cr_plan, doc, summary.model_dump(mode="json"), question="Reverse the duplicate credit")
+    assert any("DUPLICATE_SIGN_ERROR" in e for e in errs)
+
+
 
 

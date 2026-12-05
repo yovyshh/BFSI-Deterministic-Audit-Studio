@@ -52,6 +52,9 @@ ALLOWED_SUMMARY_KEYS: Set[str] = {
     "missing_amount_transaction_count",
     "excess_duplicate_debits_total",
     "excess_duplicate_credits_total",
+    "adjusted_total_debits",
+    "adjusted_total_credits",
+    "adjusted_closing_balance_after_duplicate_reversal",
 }
 
 
@@ -60,6 +63,7 @@ class PlanStep(BaseModel):
     op: Literal[
         "select_rows",
         "select_duplicate_excess_rows",
+        "reverse_duplicate_impact",
         "sum_rows",
         "count_rows",
         "get_row_amount",
@@ -118,6 +122,35 @@ def _parse_opt_decimal(val: Any) -> Optional[Decimal]:
     if not cleaned:
         return None
     return Decimal(cleaned)
+
+
+def _compute_dedup_summary_metrics(
+    doc: FinancialDocument,
+    summary: Dict[str, Any],
+    dup_info: Dict[str, Any],
+) -> Dict[str, Optional[str]]:
+    """Deterministically compute deduplicated totals and closing balance using accounting sign laws."""
+    excess_dr = Decimal(str(dup_info.get("excess_duplicate_debits_total") or "0.00"))
+    excess_cr = Decimal(str(dup_info.get("excess_duplicate_credits_total") or "0.00"))
+    calc_dr = Decimal(str(summary.get("total_debits") or "0.00"))
+    calc_cr = Decimal(str(summary.get("total_credits") or "0.00"))
+    adj_dr = format_money(calc_dr - excess_dr, doc.currency) or "0.00"
+    adj_cr = format_money(calc_cr - excess_cr, doc.currency) or "0.00"
+
+    raw_cb = summary.get("calculated_closing_balance")
+    adj_cb: Optional[str] = None
+    if raw_cb is not None:
+        calc_cb = Decimal(str(raw_cb))
+        # Reversing excess DEBIT adds cash; reversing excess CREDIT subtracts cash
+        adj_cb = format_money(calc_cb + excess_dr - excess_cr, doc.currency)
+
+    return {
+        "excess_duplicate_debits_total": format_money(excess_dr, doc.currency) or "0.00",
+        "excess_duplicate_credits_total": format_money(excess_cr, doc.currency) or "0.00",
+        "adjusted_total_debits": adj_dr,
+        "adjusted_total_credits": adj_cr,
+        "adjusted_closing_balance_after_duplicate_reversal": adj_cb,
+    }
 
 
 def validate_query_plan(
@@ -192,21 +225,91 @@ def validate_query_plan(
 
         defined_steps.add(step.step_id)
 
-    # Duplicate-Reversal Sanity Check
+    # Duplicate-Reversal & Sign / Adjusted-Denominator Sanity Checks
+    dup_info = DuplicateDetectionEngine.detect(doc)
+    step_by_id = {s.step_id: s for s in plan.steps}
+
+    def _dup_direction_of_step(st: Optional[PlanStep]) -> Optional[str]:
+        if st is None:
+            return None
+        if st.op == "get_summary_metric":
+            mk = str((st.args or {}).get("metric_key") or "")
+            if mk == "excess_duplicate_debits_total":
+                return "DEBIT"
+            if mk == "excess_duplicate_credits_total":
+                return "CREDIT"
+        if st.op == "sum_rows":
+            src = step_by_id.get(str((st.args or {}).get("step_ref") or ""))
+            if src is not None and src.op == "select_duplicate_excess_rows":
+                d_arg = str((src.args or {}).get("direction") or "").upper()
+                if d_arg in {"DEBIT", "CREDIT"}:
+                    return d_arg
+                # Infer direction from actual excess rows
+                dirs = {g.get("direction") for g in (dup_info.get("duplicate_groups") or [])}
+                if len(dirs) == 1:
+                    return next(iter(dirs))
+        return None
+
+    for s in plan.steps:
+        if s.op in {"add", "subtract"}:
+            l_s = step_by_id.get(str((s.args or {}).get("left_ref") or ""))
+            r_s = step_by_id.get(str((s.args or {}).get("right_ref") or ""))
+            l_is_cb = (
+                l_s is not None
+                and l_s.op == "get_summary_metric"
+                and "closing_balance" in str((l_s.args or {}).get("metric_key") or "")
+            )
+            r_dup_dir = _dup_direction_of_step(r_s)
+            if l_is_cb and r_dup_dir == "DEBIT" and s.op == "subtract":
+                errors.append(
+                    "DUPLICATE_SIGN_ERROR: Reversing an excess DEBIT ADDS cash to closing balance (do not subtract); "
+                    "use get_summary_metric('adjusted_closing_balance_after_duplicate_reversal') or op='reverse_duplicate_impact'."
+                )
+            elif l_is_cb and r_dup_dir == "CREDIT" and s.op == "add":
+                errors.append(
+                    "DUPLICATE_SIGN_ERROR: Reversing an excess CREDIT SUBTRACTS cash from closing balance (do not add); "
+                    "use get_summary_metric('adjusted_closing_balance_after_duplicate_reversal') or op='reverse_duplicate_impact'."
+                )
+        elif s.op == "ratio_pct":
+            num_s = step_by_id.get(str((s.args or {}).get("numerator_ref") or ""))
+            den_s = step_by_id.get(str((s.args or {}).get("denominator_ref") or ""))
+            if num_s is not None and num_s.op == "sum_rows" and den_s is not None and den_s.op == "get_summary_metric":
+                src = step_by_id.get(str((num_s.args or {}).get("step_ref") or ""))
+                den_key = str((den_s.args or {}).get("metric_key") or "")
+                if (
+                    src is not None
+                    and src.op == "select_rows"
+                    and bool((src.args or {}).get("exclude_exact_duplicates", False))
+                ):
+                    if den_key == "total_debits" and Decimal(str(dup_info.get("excess_duplicate_debits_total") or "0.00")) > 0:
+                        errors.append(
+                            "DEDUP_DENOMINATOR_ERROR: Denominator for post-deduplication debit ratio must be "
+                            "get_summary_metric('adjusted_total_debits'), not gross 'total_debits'."
+                        )
+                    elif den_key == "total_credits" and Decimal(str(dup_info.get("excess_duplicate_credits_total") or "0.00")) > 0:
+                        errors.append(
+                            "DEDUP_DENOMINATOR_ERROR: Denominator for post-deduplication credit ratio must be "
+                            "get_summary_metric('adjusted_total_credits'), not gross 'total_credits'."
+                        )
+
     if _DUP_REVERSAL_RE.search(question or ""):
-        dup_info = DuplicateDetectionEngine.detect(doc)
         if dup_info.get("excess_duplicate_row_uids"):
             uses_dup_op = any(
-                s.op == "select_duplicate_excess_rows"
+                s.op in {"select_duplicate_excess_rows", "reverse_duplicate_impact"}
                 or (s.op == "select_rows" and bool((s.args or {}).get("exclude_exact_duplicates", False)))
                 or (
                     s.op == "get_summary_metric"
                     and str((s.args or {}).get("metric_key") or "")
-                    in {"excess_duplicate_debits_total", "excess_duplicate_credits_total"}
+                    in {
+                        "excess_duplicate_debits_total",
+                        "excess_duplicate_credits_total",
+                        "adjusted_total_debits",
+                        "adjusted_total_credits",
+                        "adjusted_closing_balance_after_duplicate_reversal",
+                    }
                 )
                 for s in plan.steps
             )
-            step_by_id = {s.step_id: s for s in plan.steps}
             bad_closing_adj = False
             for s in plan.steps:
                 if s.op in {"add", "subtract"}:
@@ -224,13 +327,12 @@ def validate_query_plan(
                         if other is not None and other.op == "sum_rows":
                             src = step_by_id.get(str((other.args or {}).get("step_ref") or ""))
                             if src is not None and src.op == "select_rows":
-                                # Adding/subtracting a category sum (e.g. account_code_prefix) into closing balance
                                 if (src.args or {}).get("account_code_prefix") or (src.args or {}).get("keyword_contains"):
                                     bad_closing_adj = True
             if bad_closing_adj or not uses_dup_op:
                 errors.append(
                     "DUPLICATE_REVERSAL_ERROR: Question asks to reverse/remove exact duplicate(s); "
-                    "use op='select_duplicate_excess_rows' (or metric_key='excess_duplicate_debits_total') "
+                    "use op='reverse_duplicate_impact' / get_summary_metric('adjusted_closing_balance_after_duplicate_reversal') "
                     "and select_rows(..., exclude_exact_duplicates=True) instead of adding/subtracting a category sum."
                 )
 
@@ -255,6 +357,7 @@ def execute_query_plan(
     """Execute a validated QueryPlan purely in Python Decimal."""
     row_by_uid = {(t.row_uid or t.transaction_id): t for t in doc.transactions}
     dup_info = DuplicateDetectionEngine.detect(doc)
+    dedup_metrics = _compute_dedup_summary_metrics(doc, summary, dup_info)
     excess_dup_uids: Set[str] = set(dup_info.get("excess_duplicate_row_uids") or [])
     step_values: Dict[str, Any] = {}
     step_uids: Dict[str, List[str]] = {}
@@ -368,6 +471,41 @@ def execute_query_plan(
             step_values[step.step_id] = matched
             step_uids[step.step_id] = [t.row_uid or t.transaction_id for t in matched]
 
+        elif op == "reverse_duplicate_impact":
+            adj_cb_str = dedup_metrics.get("adjusted_closing_balance_after_duplicate_reversal")
+            uids = list(dup_info.get("excess_duplicate_row_uids") or [])
+            for uid in uids:
+                if uid in row_by_uid:
+                    _add_ev(row_by_uid[uid])
+            token = f"M{m_idx}"
+            m_idx += 1
+            if adj_cb_str is None:
+                step_values[step.step_id] = None
+                step_uids[step.step_id] = uids
+                metrics.append(VerifiedMetric(
+                    token=token,
+                    step_id=step.step_id,
+                    value="N/A",
+                    formatted="N/A",
+                    formula="adjusted_closing_balance_after_duplicate_reversal = N/A",
+                    source_row_uids=uids,
+                ))
+            else:
+                adj_cb_val = Decimal(adj_cb_str)
+                step_values[step.step_id] = adj_cb_val
+                step_uids[step.step_id] = uids
+                base_cb = summary.get("calculated_closing_balance")
+                ex_dr = dedup_metrics["excess_duplicate_debits_total"]
+                ex_cr = dedup_metrics["excess_duplicate_credits_total"]
+                metrics.append(VerifiedMetric(
+                    token=token,
+                    step_id=step.step_id,
+                    value=str(adj_cb_val.quantize(Q2, rounding=ROUND_HALF_UP)),
+                    formatted=adj_cb_str,
+                    formula=f"{base_cb} + {ex_dr} - {ex_cr} = {adj_cb_str}",
+                    source_row_uids=uids,
+                ))
+
         elif op == "select_duplicate_excess_rows":
             req_dir = str(args.get("direction") or "").strip().upper()
             matched = []
@@ -383,6 +521,41 @@ def execute_query_plan(
                 _add_ev(t)
             step_values[step.step_id] = matched
             step_uids[step.step_id] = [t.row_uid or t.transaction_id for t in matched]
+
+        elif op == "reverse_duplicate_impact":
+            adj_cb_str = dedup_metrics.get("adjusted_closing_balance_after_duplicate_reversal")
+            uids = list(dup_info.get("excess_duplicate_row_uids") or [])
+            for uid in uids:
+                if uid in row_by_uid:
+                    _add_ev(row_by_uid[uid])
+            token = f"M{m_idx}"
+            m_idx += 1
+            if adj_cb_str is None:
+                step_values[step.step_id] = None
+                step_uids[step.step_id] = uids
+                metrics.append(VerifiedMetric(
+                    token=token,
+                    step_id=step.step_id,
+                    value="N/A",
+                    formatted="N/A",
+                    formula="adjusted_closing_balance_after_duplicate_reversal = N/A",
+                    source_row_uids=uids,
+                ))
+            else:
+                adj_cb_val = Decimal(adj_cb_str)
+                step_values[step.step_id] = adj_cb_val
+                step_uids[step.step_id] = uids
+                base_cb = summary.get("calculated_closing_balance")
+                ex_dr = dedup_metrics["excess_duplicate_debits_total"]
+                ex_cr = dedup_metrics["excess_duplicate_credits_total"]
+                metrics.append(VerifiedMetric(
+                    token=token,
+                    step_id=step.step_id,
+                    value=str(adj_cb_val.quantize(Q2, rounding=ROUND_HALF_UP)),
+                    formatted=adj_cb_str,
+                    formula=f"{base_cb} + {ex_dr} - {ex_cr} = {adj_cb_str}",
+                    source_row_uids=uids,
+                ))
 
         elif op == "sum_rows":
             rows = step_values.get(args["step_ref"], [])
@@ -448,10 +621,8 @@ def execute_query_plan(
                 raw_v = format_money(doc.reported_total_credits, doc.currency)
             elif raw_v is None and key == "reported_total_debits" and doc.reported_total_debits is not None:
                 raw_v = format_money(doc.reported_total_debits, doc.currency)
-            elif raw_v is None and key == "excess_duplicate_debits_total":
-                raw_v = dup_info.get("excess_duplicate_debits_total")
-            elif raw_v is None and key == "excess_duplicate_credits_total":
-                raw_v = dup_info.get("excess_duplicate_credits_total")
+            elif raw_v is None and key in dedup_metrics:
+                raw_v = dedup_metrics.get(key)
             if raw_v is None:
                 step_values[step.step_id] = None
                 step_uids[step.step_id] = []
@@ -597,8 +768,9 @@ def resolve_placeholders(
     if token_map.get("SUMMARY.reported_total_debits") in (None, "N/A") and doc.reported_total_debits is not None:
         token_map["SUMMARY.reported_total_debits"] = format_money(doc.reported_total_debits, doc.currency) or "N/A"
     dup_info = DuplicateDetectionEngine.detect(doc)
-    token_map["SUMMARY.excess_duplicate_debits_total"] = dup_info.get("excess_duplicate_debits_total") or "0.00"
-    token_map["SUMMARY.excess_duplicate_credits_total"] = dup_info.get("excess_duplicate_credits_total") or "0.00"
+    dedup_metrics = _compute_dedup_summary_metrics(doc, summary, dup_info)
+    for dk, dv in dedup_metrics.items():
+        token_map[f"SUMMARY.{dk}"] = dv if dv is not None else "N/A"
 
     unresolved: List[str] = []
 
@@ -946,6 +1118,9 @@ class ZeroTrustQAPipeline:
             "exclude_exact_duplicates, min_amount, max_amount, strict_gt, strict_lt, only_blanks, only_explicit_zeros. "
             "To isolate ONLY the extra duplicate rows to reverse, use op='select_duplicate_excess_rows' with args={'direction': 'DEBIT'|'CREDIT'} "
             "(or metric_key='excess_duplicate_debits_total'); to compute deduplicated totals, pass exclude_exact_duplicates=true to select_rows. "
+            "For reversed closing balance after duplicate removal, ALWAYS use get_summary_metric('adjusted_closing_balance_after_duplicate_reversal') "
+            "or op='reverse_duplicate_impact' (reversing a duplicate DEBIT adds cash; reversing a duplicate CREDIT subtracts cash). "
+            "For post-deduplication debit/credit ratios, ALWAYS use get_summary_metric('adjusted_total_debits') or get_summary_metric('adjusted_total_credits') as denominator. "
             "NEVER stop at select_rows alone—always chain sum_rows/count_rows/subtract/add/ratio_pct/get_summary_metric. "
             "Example steps: "
             "[{\"step_id\":\"s1\",\"op\":\"select_rows\",\"args\":{\"section\":\"EXPENDITURE\",\"include_subtotals\":false}},"
@@ -959,9 +1134,9 @@ class ZeroTrustQAPipeline:
             for f in findings
         ]
         dup_info = DuplicateDetectionEngine.detect(doc)
+        dedup_metrics = _compute_dedup_summary_metrics(doc, summary, dup_info)
         generic_summary = {k: summary.get(k) for k in ALLOWED_SUMMARY_KEYS if k in summary}
-        generic_summary["excess_duplicate_debits_total"] = dup_info.get("excess_duplicate_debits_total")
-        generic_summary["excess_duplicate_credits_total"] = dup_info.get("excess_duplicate_credits_total")
+        generic_summary.update(dedup_metrics)
         generic_summary["excess_duplicate_row_uids"] = dup_info.get("excess_duplicate_row_uids")
         generic_summary["duplicate_groups"] = dup_info.get("duplicate_groups")
         doc_metadata = {
