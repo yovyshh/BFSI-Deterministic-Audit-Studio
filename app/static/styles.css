@@ -167,6 +167,17 @@ html, body {
   font-family: var(--mono);
 }
 
+.msg-user-preview {
+  display: block;
+  max-width: 260px;
+  max-height: 220px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  margin-bottom: 8px;
+  object-fit: contain;
+  background: var(--bg);
+}
+
 .msg-ai {
   align-self: flex-start;
   width: 100%;
@@ -387,6 +398,14 @@ html, body {
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text);
+}
+
+.attachment-thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--border);
 }
 
 .attachment-remove {

@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   activeDocId: null,
   attachedFile: null,
+  attachedPreviewUrl: null,
   isGenerating: false,
   abortController: null,
   userScrolledUp: false,
@@ -196,9 +197,13 @@ function renderAttachmentBar() {
     return;
   }
   bar.style.display = "flex";
-  bar.innerHTML = `<span class="attachment-chip">${escapeHtml(state.attachedFile.name)} <button type="button" class="attachment-remove" id="removeAttachmentBtn" title="Remove">&times;</button></span>`;
+  const thumbHtml = state.attachedPreviewUrl
+    ? `<img src="${state.attachedPreviewUrl}" alt="Preview" class="attachment-thumb" />`
+    : "";
+  bar.innerHTML = `<span class="attachment-chip">${thumbHtml}<span>${escapeHtml(state.attachedFile.name)}</span><button type="button" class="attachment-remove" id="removeAttachmentBtn" title="Remove">&times;</button></span>`;
   $("removeAttachmentBtn").addEventListener("click", () => {
     state.attachedFile = null;
+    state.attachedPreviewUrl = null;
     $("fileInput").value = "";
     renderAttachmentBar();
   });
@@ -217,12 +222,14 @@ async function pollRuntimeStatus() {
   }
 }
 
-function appendUserMessage(text, fileName) {
+function appendUserMessage(text, fileName, previewUrl) {
   const welcome = $("welcomeState");
   if (welcome) welcome.remove();
   const el = document.createElement("div");
   el.className = "msg-user";
-  el.innerHTML = (fileName ? `<div class="msg-user-file">Attached: ${escapeHtml(fileName)}</div>\n` : "") + escapeHtml(text);
+  const imgHtml = previewUrl ? `<img src="${previewUrl}" alt="${escapeHtml(fileName || "Uploaded image")}" class="msg-user-preview" />` : "";
+  const fileHtml = fileName ? `<div class="msg-user-file">Attached: ${escapeHtml(fileName)}</div>\n` : "";
+  el.innerHTML = imgHtml + fileHtml + escapeHtml(text);
   $("chatFeed").appendChild(el);
   state.userScrolledUp = false;
   scrollToBottomIfNeeded();
@@ -254,12 +261,14 @@ async function sendMessage() {
   if (!prompt || state.isGenerating) return;
 
   const file = state.attachedFile;
-  appendUserMessage(prompt, file ? file.name : null);
+  const previewUrl = state.attachedPreviewUrl;
+  appendUserMessage(prompt, file ? file.name : null, previewUrl);
 
   $("chatInput").value = "";
   autoResizeTextarea();
   if (file) {
     state.attachedFile = null;
+    state.attachedPreviewUrl = null;
     $("fileInput").value = "";
     renderAttachmentBar();
   }
@@ -420,6 +429,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("fileInput").addEventListener("change", () => {
     const f = $("fileInput").files[0] || null;
     state.attachedFile = f;
+    state.attachedPreviewUrl = f && f.type.startsWith("image/") ? URL.createObjectURL(f) : null;
     renderAttachmentBar();
   });
 
